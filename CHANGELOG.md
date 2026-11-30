@@ -3,6 +3,27 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.2.1
+
+### Fixed
+
+- **A large upload is no longer lost when the service asks its caller for a fresh nonce.** When a caller's proof
+  carried no nonce or a stale one, the service answered with the nonce challenge before reading the file, and for a
+  body above 256 KiB the connection was then closed, so the caller could lose the answer and report an unreachable
+  store instead of repeating the upload. The service now reads the body first, and the caller repeats the upload
+  with the nonce. This comes with go-authbyte v0.47.1, which the service now runs on.
+
+### Added
+
+- **`DPOP_CHALLENGE_DRAIN_LIMIT`** (bytes, default 64 MiB): the most of a request body that is read before a nonce
+  challenge is answered; `0` turns the reading off. The default is above this service's own limits (`MAX_FILE_BYTES`
+  25 MiB, `MAX_ASSEMBLE_BYTES` 32 MiB); raise it if those are raised above it.
+
+### Changed
+
+- **A caller that holds a token without its key is refused, no longer challenged.** A proof without a nonce is asked
+  for one only after the proof's key has been matched to the token.
+
 ## v0.2.0
 
 ### Added
