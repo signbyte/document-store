@@ -6,7 +6,7 @@ require (
 	azugo.io/azugo v0.50.2
 	azugo.io/core v0.50.1
 	github.com/gmb-lib/go-asice v1.6.5
-	github.com/gmb-lib/go-authbyte v0.46.0
+	github.com/gmb-lib/go-authbyte v0.47.1
 	github.com/gmb-lib/go-docgate v1.0.7
 	github.com/gmb-lib/go-gdpr-audit v1.2.0
 	github.com/gmb-lib/go-platform-kit v1.13.0
