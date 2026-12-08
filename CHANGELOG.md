@@ -3,6 +3,44 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.3.0
+
+### Fixed
+
+- **A large file read slowly is no longer cut.** The two routes that answer a stored file's bytes, a document's
+  content (`GET /api/v1/documents/{id}/content`) and an inner file of a container
+  (`GET /api/v1/documents/{id}/data-objects/{name}`), were written under the server's own write timeout
+  (`SERVER_WRITE_TIMEOUT`, 10 seconds by default). A caller that copies the file onward as it reads it, as the
+  platform's edges now do, reads at the speed of its own reader, so the download of a large file was cut at 10
+  seconds. These two routes now answer the file as a stream of pieces of at most 64 KiB, with the file's length as
+  `Content-Length`, and give the write a deadline of their own that moves only while the reader keeps up a minimum
+  rate; no other route changes. **Deploy this version before the services that read files from it are moved to streaming**: on an older
+  store a slow download is still cut after about 10 seconds.
+
+### Added
+
+- **`FILE_WRITE_STALL`** (default `30s`, must be above `0`): the window of a write of a file's bytes. The write has a
+  deadline at the end of its window; when at least `FILE_WRITE_MIN_RATE` times the window's length in bytes have been
+  handed to the connection since the window began, a new window begins and the deadline moves to its end. A caller
+  that stops reading, or reads slower than the minimum rate, is cut at the end of its window.
+- **`FILE_WRITE_MIN_RATE`** (default `16384` bytes per second, from 1 to 10 MiB): the rate a reader must keep up. A
+  reader at or above it is served to the end or to `FILE_WRITE_TIMEOUT`; one below it is cut at the end of its window,
+  so a few very slow readers cannot hold every slot for the whole ceiling. Bytes are counted when handed to the
+  connection, so a reader is credited the socket's own buffering ahead of what it has read.
+- **`FILE_WRITES_PER_PERSON`** (default `4`, from 1 to 64): how many writes of file bytes one person may run at once,
+  beside the whole's cap. It applies only to a token whose subject is a person, counted per subject within its
+  tenant; a service subject (`svc:...`) is counted only against `FILE_WRITES_MAX`, and an edge that reads on people's
+  behalf presents each person's own subject. A request over it is refused like one over the whole's cap, before the
+  file is loaded, and the count is released in the same cases.
+- **`FILE_WRITE_TIMEOUT`** (default `10m`, must be above `0`): the ceiling of the whole write, which the deadline
+  never moves past. It never changes `SERVER_WRITE_TIMEOUT`, which stays the limit of every other route. Raise it if
+  files are read over a slower link than the default allows for.
+- **`FILE_WRITES_MAX`** (default `16`, from 1 to 256): how many writes of file bytes may run at once. Each holds a
+  whole decrypted file in memory until it ends (up to 25 MiB, or a container of up to 32 MiB with its inner files), so
+  without a cap one caller could hold the store's memory by opening many slow reads. A byte request over the cap is
+  refused before the file is loaded, `503` with `Retry-After: 5` and the problem code `err:document:unavailable`; the
+  caller asks again shortly. A slot is released when the write ends, is cut, or the request fails.
+
 ## v0.2.1
 
 ### Fixed
