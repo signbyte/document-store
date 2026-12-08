@@ -19,11 +19,23 @@ import (
 
 type router struct {
 	*documentstore.App
+
+	// fileSlots holds one entry for each write of a stored file's bytes that is running;
+	// its capacity is FILE_WRITES_MAX.
+	fileSlots chan struct{}
+
+	// personWrites counts, for each person, the writes of file bytes that person has
+	// running; its limit is FILE_WRITES_PER_PERSON.
+	personWrites *personWrites
 }
 
 // Init registers all routes.
 func Init(a *documentstore.App) error {
-	r := &router{App: a}
+	r := &router{
+		App:          a,
+		fileSlots:    make(chan struct{}, a.Config().FileWritesMax),
+		personWrites: newPersonWrites(a.Config().FileWritesPerPerson),
+	}
 
 	// Public liveness/readiness.
 	a.Get("/healthz", r.healthz)

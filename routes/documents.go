@@ -387,6 +387,21 @@ func (r *router) getContent(ctx *azugo.Context) {
 	}
 	caller := callerID(ctx)
 
+	// Each write of a file's bytes holds the whole file in memory until it ends, so the
+	// number that run at once is capped: a request over the cap is refused before the
+	// file is loaded. The slot goes to the body once the answer is certain, and is
+	// released here on every path that does not get that far.
+	slot, ok := r.acquireFileSlot(ctx)
+	if !ok {
+		return
+	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			slot.release()
+		}
+	}()
+
 	doc, data, err := r.Documents().Content(ctx, ctx.Params.String("id"), r.reqCaller(ctx))
 	if err != nil {
 		switch {
@@ -420,7 +435,8 @@ func (r *router) getContent(ctx *azugo.Context) {
 	r.Audit().DocumentAccessed(ctx, caller, doc.Owner, doc.ID)
 
 	setDownloadHeaders(ctx, doc.Filename, doc.Mime)
-	ctx.Raw(data)
+	handedOver = true
+	r.serveFileBytes(ctx, slot, data)
 }
 
 // deleteDocument soft-deletes an owned document and destroys its bytes + data key
@@ -1031,6 +1047,19 @@ func (r *router) extractObject(ctx *azugo.Context) {
 	}
 	caller := callerID(ctx)
 
+	// As for a content read: a slot for the write of the bytes, taken before the file
+	// is loaded and released on every path that does not hand it to the body.
+	slot, ok := r.acquireFileSlot(ctx)
+	if !ok {
+		return
+	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			slot.release()
+		}
+	}()
+
 	doc, data, err := r.Documents().Content(ctx, ctx.Params.String("id"), r.reqCaller(ctx))
 	if err != nil {
 		r.writeStoreErr(ctx, err)
@@ -1084,7 +1113,8 @@ func (r *router) extractObject(ctx *azugo.Context) {
 			}
 		}
 		setDownloadHeaders(ctx, name, mime)
-		ctx.Raw(o.Data)
+		handedOver = true
+		r.serveFileBytes(ctx, slot, o.Data)
 
 		return
 	}

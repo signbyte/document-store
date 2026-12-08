@@ -56,6 +56,43 @@ type Configuration struct {
 	// smaller than MaxFileBytes.
 	MaxAssembleBytes int64 `mapstructure:"max_assemble_bytes" validate:"required,gt=0"`
 
+	// FileWriteTimeout is the most a write of a stored file's bytes to the caller may
+	// take in all, from the moment the answer is ready: the ceiling of the write. The
+	// server's own write timeout (SERVER_WRITE_TIMEOUT, 10 seconds by default) is for
+	// answers that are built and sent at once; a caller that reads a large file as it
+	// copies it onward reads at its own speed, and would be cut by it. Only the routes
+	// that answer file bytes use this; every other route keeps the server's.
+	// Required, > 0.
+	FileWriteTimeout time.Duration `mapstructure:"file_write_timeout" validate:"required,gt=0"`
+
+	// FileWriteStall is the window of a write of a stored file's bytes: the write has a
+	// deadline at the end of its window, and when at least FileWriteMinRate times the
+	// window's length in bytes have been handed to the connection since the window began,
+	// a new window begins and the deadline moves to its end, never past
+	// FileWriteTimeout. A caller that reads slower than the minimum rate, or stops
+	// reading, is cut at the end of its window; one at or above it is served to the end.
+	// Required, > 0.
+	FileWriteStall time.Duration `mapstructure:"file_write_stall" validate:"required,gt=0"`
+
+	// FileWriteMinRate is the rate, in bytes per second, a reader of a stored file must
+	// keep up for the write to go on: see FileWriteStall. Without a floor a reader at
+	// one kilobyte a second would move the deadline for as long as the ceiling allows,
+	// and a few of them would hold every slot. Required, 1 byte to 10 MiB a second.
+	FileWriteMinRate int64 `mapstructure:"file_write_min_rate" validate:"required,min=1,max=10485760"`
+
+	// FileWritesPerPerson is how many writes of file bytes one person may run at once,
+	// keyed on the token's subject within its tenant, so that one person cannot hold
+	// every slot. It applies only to a subject that is a person; a service subject is
+	// counted only against FileWritesMax (an edge that reads for people on their behalf
+	// presents each person's own subject). Required, 1 to 64.
+	FileWritesPerPerson int `mapstructure:"file_writes_per_person" validate:"required,min=1,max=64"`
+
+	// FileWritesMax is how many writes of stored files' bytes may run at once. Each one
+	// holds a whole decrypted file in memory for as long as it lasts, so the number is
+	// what bounds the memory the byte routes can be made to hold. A byte request over
+	// it is refused before the file is loaded. Required, 1 to 256.
+	FileWritesMax int `mapstructure:"file_writes_max" validate:"required,min=1,max=256"`
+
 	// --- Encrypted byte store: S3-API object storage (e.g. RustFS, Scality) ---
 	// Coded to the S3 API via minio-go (the platform object-storage standard, not a
 	// vendor SDK). When S3Endpoint + S3Bucket are set the S3 backend is used;
@@ -179,6 +216,11 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	// Upload + retention defaults.
 	v.SetDefault("max_file_bytes", 25*1024*1024)     // 25 MiB
 	v.SetDefault("max_assemble_bytes", 32*1024*1024) // 32 MiB
+	v.SetDefault("file_write_timeout", 10*time.Minute)
+	v.SetDefault("file_write_stall", 30*time.Second)
+	v.SetDefault("file_write_min_rate", 16384) // bytes per second
+	v.SetDefault("file_writes_max", 16)
+	v.SetDefault("file_writes_per_person", 4)
 	v.SetDefault("document_retention_ttl", 24*time.Hour)
 	v.SetDefault("document_retention_sweep_interval", 15*time.Minute)
 	v.SetDefault("document_retention_sweep_batch", 500)
@@ -194,6 +236,11 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	_ = v.BindEnv("document_store_dsn", "DOCUMENT_STORE_DSN")
 	_ = v.BindEnv("max_file_bytes", "MAX_FILE_BYTES")
 	_ = v.BindEnv("max_assemble_bytes", "MAX_ASSEMBLE_BYTES")
+	_ = v.BindEnv("file_write_timeout", "FILE_WRITE_TIMEOUT")
+	_ = v.BindEnv("file_write_stall", "FILE_WRITE_STALL")
+	_ = v.BindEnv("file_write_min_rate", "FILE_WRITE_MIN_RATE")
+	_ = v.BindEnv("file_writes_max", "FILE_WRITES_MAX")
+	_ = v.BindEnv("file_writes_per_person", "FILE_WRITES_PER_PERSON")
 	_ = v.BindEnv("document_retention_ttl", "DOCUMENT_RETENTION_TTL")
 	_ = v.BindEnv("document_retention_sweep_interval", "DOCUMENT_RETENTION_SWEEP_INTERVAL")
 	_ = v.BindEnv("document_retention_sweep_batch", "DOCUMENT_RETENTION_SWEEP_BATCH")
