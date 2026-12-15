@@ -1,12 +1,12 @@
 module github.com/signbyte/document-store
 
-go 1.27.4
+go 1.27.5
 
 require (
 	azugo.io/azugo v0.50.2
 	azugo.io/core v0.50.1
 	github.com/gmb-lib/go-asice v1.6.5
-	github.com/gmb-lib/go-authbyte v0.47.1
+	github.com/gmb-lib/go-authbyte v0.50.0
 	github.com/gmb-lib/go-docgate v1.0.7
 	github.com/gmb-lib/go-gdpr-audit v1.2.0
 	github.com/gmb-lib/go-platform-kit v1.13.0
@@ -107,9 +107,9 @@ require (
 	go.uber.org/atomic v1.12.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/image v0.48.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
