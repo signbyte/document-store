@@ -210,10 +210,11 @@ type Caller struct {
 	// Product is the product-under-organisation principal a service call acts
 	// as, derived from the credential it authenticated with — never from
 	// anything in the request. Empty for a person's call. Tenant is the
-	// organisation that principal is acting for, and a product-owned row must
-	// carry the same one: the organisation is inside the principal already, so
-	// this is the check that still holds if a principal is ever written
-	// differently.
+	// organisation that principal is acting for. The product's right counts only
+	// on a row that carries the same one; on any other row the caller is judged
+	// by what it holds in its own name or by identity code. The organisation is
+	// inside the principal already, so this is the check that still holds if a
+	// principal is ever written differently.
 	Product string
 	Tenant  string
 }

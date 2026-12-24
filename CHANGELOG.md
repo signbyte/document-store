@@ -3,6 +3,15 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.4.1
+
+### Fixed
+
+- **A client that is listed as a product now reads, lists and deletes what it uploaded in its own name.** A client in
+  `DOCUMENT_PRODUCT_CLIENTS` whose token names an organisation could upload without `retention_class=durable` and was
+  then told the document does not exist. The rule lives in the database procedures, so the fix needs the platform
+  database release v0.36.0; this release brings only the development in-memory store in line with it.
+
 ## v0.4.0
 
 ### Changed

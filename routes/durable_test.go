@@ -261,6 +261,58 @@ func TestProductReleasesItsOwnDocument(t *testing.T) {
 		fasthttp.StatusNotFound))
 }
 
+// A client that may own documents for an organisation can also upload in its own
+// name. That document carries no organisation and stays the client's own: it
+// reads, lists and deletes it with its organisation on the token.
+func TestProductClientReachesWhatItUploadedInItsOwnName(t *testing.T) {
+	app := testApp(t)
+	app.Start(t)
+	defer app.Stop()
+
+	resp := upload(t, app, scopeRead+","+scopeWrite, productClient, testOrg, nil)
+	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusCreated))
+
+	var ing response.Ingested
+	decode(t, resp, &ing)
+
+	got := readDocument(t, app, ing.ID, productClient, testOrg)
+	qt.Assert(t, qt.Equals(got.StatusCode(), fasthttp.StatusOK))
+
+	tc := app.TestClient()
+	listResp, err := tc.Get("/api/v1/documents",
+		tc.WithHeader("X-Test-Scopes", scopeRead),
+		tc.WithHeader("X-Test-Sub", productClient),
+		tc.WithHeader("X-Test-Tenant", testOrg))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Assert(t, qt.Equals(listResp.StatusCode(), fasthttp.StatusOK))
+
+	var list response.DocumentList
+	decode(t, listResp, &list)
+	qt.Assert(t, qt.HasLen(list.Documents, 1))
+	qt.Check(t, qt.Equals(list.Documents[0].ID, ing.ID))
+
+	// The upload is the account's, not the organisation's, so it follows the
+	// account to another organisation and to nobody else.
+	qt.Check(t, qt.Equals(
+		readDocument(t, app, ing.ID, productClient, otherOrg).StatusCode(),
+		fasthttp.StatusOK))
+
+	absent := readDocument(t, app, "01K0000000000000000ABSENT", "svc:not-a-product", testOrg)
+	qt.Assert(t, qt.Equals(absent.StatusCode(), fasthttp.StatusNotFound))
+	other := readDocument(t, app, ing.ID, "svc:not-a-product", testOrg)
+	qt.Check(t, qt.Equals(other.StatusCode(), fasthttp.StatusNotFound))
+	qt.Check(t, qt.Equals(refusalShape(t, other), refusalShape(t, absent)))
+
+	delTC := app.TestClient()
+	del, err := delTC.Delete("/api/v1/documents/"+ing.ID,
+		delTC.WithHeader("X-Test-Scopes", scopeRead+","+scopeWrite),
+		delTC.WithHeader("X-Test-Sub", productClient),
+		delTC.WithHeader("X-Test-Tenant", testOrg))
+	qt.Assert(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(del.StatusCode(), fasthttp.StatusNoContent))
+	fasthttp.ReleaseResponse(del)
+}
+
 // refusalShape is a refusal body with its correlation id removed. Everything else
 // must match a genuinely absent document byte for byte; the trace id is per-request
 // by design and is the one field that legitimately differs.

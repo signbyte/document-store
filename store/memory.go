@@ -42,16 +42,18 @@ func chainRootID(d *Document) string {
 	return d.ID
 }
 
-// tenantMatches mirrors the organisation check the read procedures apply: a
-// caller acting as a product may only reach rows of the organisation it is
-// acting for. It is a second lock on a door the principal already closes, and
+// judgedFor mirrors the organisation check the read procedures apply: a caller
+// acting as a product has its right as a product only on rows of the
+// organisation it is acting for. On any other row that right alone is switched
+// off, and what the account holds in its own name or by identity code is judged
+// as for anyone. It is a second lock on a door the principal already closes, and
 // it is the one that still holds if a principal is ever written differently.
-func tenantMatches(d *Document, caller Caller) bool {
-	if caller.Product == "" {
-		return true
+func judgedFor(d *Document, caller Caller) Caller {
+	if caller.Product != "" && d.TenantID != caller.Tenant {
+		caller.Product = ""
 	}
 
-	return d.TenantID == caller.Tenant
+	return caller
 }
 
 // allows mirrors document.acl_allows: true when the caller holds right on the
@@ -404,7 +406,7 @@ func (m *Memory) Get(_ context.Context, id string, caller Caller) (*Document, er
 	defer m.mu.Unlock()
 
 	d, ok := m.rows[id]
-	if !ok || !m.allows(chainRootID(d), caller, "read") || !tenantMatches(d, caller) {
+	if !ok || !m.allows(chainRootID(d), judgedFor(d, caller), "read") {
 		return nil, ErrNotFound
 	}
 
@@ -470,10 +472,7 @@ func (m *Memory) List(_ context.Context, caller Caller, limit int, after string)
 
 	var out []*Document
 	for _, d := range m.rows {
-		if d.Status == "deleted" || !m.allows(chainRootID(d), caller, "read") {
-			continue
-		}
-		if !tenantMatches(d, caller) {
+		if d.Status == "deleted" || !m.allows(chainRootID(d), judgedFor(d, caller), "read") {
 			continue
 		}
 		if after != "" && d.ID >= after {
@@ -911,7 +910,10 @@ func (m *Memory) RemoveAccess(_ context.Context, docID string, caller Caller) ([
 		return nil, ErrNotFound
 	}
 	root := chainRootID(d)
-	if !m.allows(root, caller, "read") || !tenantMatches(d, caller) {
+	// The same adjusted caller decides below which entries are dropped, so a
+	// product right that does not count here is not released either.
+	caller = judgedFor(d, caller)
+	if !m.allows(root, caller, "read") {
 		return nil, ErrNotFound
 	}
 
