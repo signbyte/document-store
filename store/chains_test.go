@@ -40,7 +40,7 @@ func TestListChainsOneRowPerChain(t *testing.T) {
 	ctx := context.Background()
 
 	// Chain 1: plain unsigned upload (a workflow draft).
-	draft := mustInsert(t, m, InsertInput{Owner: "alice", Filename: "draft.md"})
+	draft := mustInsert(t, m, InsertInput{Owner: "alice", Filename: "draft.txt"})
 	// Chain 2: upload that arrived already signed (ingested as a pdf head).
 	pre := mustInsert(t, m, InsertInput{Owner: "alice", Kind: "pdf", Status: "signed", Filename: "signed.pdf"})
 	// Chain 3: platform-signed (source + live container).
