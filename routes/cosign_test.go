@@ -30,7 +30,8 @@ func sha256b64(data []byte) string {
 
 // makeXAdES builds a minimal detached XAdES signature file referencing exactly the
 // given data objects with correct SHA-256 digests (enough for asice.CheckReferences
-// + the co-sign target check; no real cryptographic signature value).
+// + the co-sign target check). The signature value is no real one, but it differs
+// by id, as two signatures' values do.
 func makeXAdES(t *testing.T, id string, docs []asice.File) []byte {
 	t.Helper()
 
@@ -49,8 +50,8 @@ func makeXAdES(t *testing.T, id string, docs []asice.File) []byte {
 		`<ds:Reference Type="http://uri.etsi.org/01903#SignedProperties" URI="#sp">`+
 		`<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>`+
 		`<ds:DigestValue>%s</ds:DigestValue></ds:Reference></ds:SignedInfo>`+
-		`<ds:SignatureValue>Zm9v</ds:SignatureValue></ds:Signature></asic:XAdESSignatures>`,
-		id, refs.String(), sha256b64([]byte("props"))))
+		`<ds:SignatureValue>%s</ds:SignatureValue></ds:Signature></asic:XAdESSignatures>`,
+		id, refs.String(), sha256b64([]byte("props")), base64.StdEncoding.EncodeToString([]byte(id))))
 }
 
 // makeFileless strips the container-root data objects, leaving the mimetype +
@@ -80,6 +81,29 @@ func makeFileless(t *testing.T, container []byte) []byte {
 	qt.Assert(t, qt.IsNil(zw.Close()))
 
 	return buf.Bytes()
+}
+
+// buildContainer is a container of docs with one signature, as a signing service
+// builds it.
+func buildContainer(t *testing.T, docs []asice.File, sigID string) []byte {
+	t.Helper()
+	full, err := asice.BuildContainer(docs, []asice.File{{Name: "s1.xml", Data: makeXAdES(t, sigID, docs)}}, nil)
+	qt.Assert(t, qt.IsNil(err))
+
+	return full
+}
+
+// contentOf is a stored document's bytes as its owner reads them.
+func contentOf(t *testing.T, app *azugo.TestApp, id, owner string) []byte {
+	t.Helper()
+	tc := app.TestClient()
+	resp, err := tc.Get("/api/v1/documents/"+id+"/content",
+		tc.WithHeader("X-Test-Scopes", scopeRead), tc.WithHeader("X-Test-Sub", owner))
+	qt.Assert(t, qt.IsNil(err))
+	defer fasthttp.ReleaseResponse(resp)
+	qt.Assert(t, qt.Equals(resp.StatusCode(), fasthttp.StatusOK))
+
+	return bytes.Clone(bodyOf(t, resp))
 }
 
 // assembleContainer builds a container from docs + one XAdES signature via the

@@ -89,6 +89,13 @@ func hasRight(rights []string, want string) bool {
 	return false
 }
 
+// maySign mirrors the check the procedures make before a signed file is stored or
+// replaced: `cosign` on the chain, as the subject or by identity code. A product's
+// right never counts: signing is a person's act.
+func (m *Memory) maySign(chainRoot string, caller Caller) bool {
+	return m.allows(chainRoot, Caller{Sub: caller.Sub, Serial: caller.Serial}, "cosign")
+}
+
 // Close is a no-op for the in-memory backend.
 func (m *Memory) Close() {}
 
@@ -109,6 +116,15 @@ func (m *Memory) Insert(_ context.Context, in InsertInput) (string, error) {
 	kind := in.Kind
 	if kind == "" {
 		kind = "source"
+	}
+	if in.ParentID != "" {
+		root := in.ParentID
+		if parent, ok := m.rows[in.ParentID]; ok {
+			root = chainRootID(parent)
+		}
+		if !m.maySign(root, Caller{Sub: in.Owner, Serial: in.CallerSerial}) {
+			return "", ErrNotCosigner
+		}
 	}
 	// One live signed artifact per chain, per form: a second concurrent creation
 	// from the same source loses so the caller re-resolves the current one (a
@@ -206,6 +222,9 @@ func (m *Memory) ReplaceContainerBlob(_ context.Context, in ReplaceInput) (*Docu
 	if !ok || d.Status == "deleted" || d.Kind == "source" {
 		return nil, nil, ErrNotFound
 	}
+	if !m.maySign(chainRootID(d), in.Caller) {
+		return nil, nil, ErrNotCosigner
+	}
 	if d.ContentHash != in.ExpectedHash {
 		return nil, nil, ErrChainAdvanced
 	}
@@ -278,7 +297,9 @@ func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef,
 		presv = "none"
 	}
 	retention := in.RetentionUntil
+	unsigned := false
 	m.rows[id] = &Document{
+		HasSignatures:     &unsigned,
 		ID:                id,
 		Owner:             in.Owner,
 		TenantID:          in.TenantID,
@@ -350,6 +371,8 @@ func (m *Memory) Rebundle(_ context.Context, in RebundleInput) (*Document, *Purg
 	d.Size = in.Size
 	d.EncryptionKeyRef = in.EncryptionKeyRef
 	d.InnerFiles = in.InnerFiles
+	unsigned := false
+	d.HasSignatures = &unsigned
 	d.UpdatedAt = time.Now().UTC()
 
 	absorbed := make([]PurgedRef, 0, len(docs))
@@ -420,8 +443,10 @@ func (m *Memory) Get(_ context.Context, id string, caller Caller) (*Document, er
 	return out, nil
 }
 
-// GetContainerByParent returns the chain's single container the caller may read,
-// or ErrNotFound (no container yet, or the caller is not on the chain ACL).
+// GetContainerByParent returns the container that is the chain's head — a child
+// of the root first, else the root itself when it is a container carrying a
+// signature — or ErrNotFound (no such container, or the caller is not on the
+// chain ACL).
 func (m *Memory) GetContainerByParent(_ context.Context, parentID string, caller Caller) (*Document, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -429,13 +454,30 @@ func (m *Memory) GetContainerByParent(_ context.Context, parentID string, caller
 	if parentID == "" || !m.allows(parentID, caller, "read") {
 		return nil, ErrNotFound
 	}
+	var child *Document
 	for _, d := range m.rows {
 		if d.Kind == "container" && d.ParentID == parentID && d.Status != "deleted" {
-			return clone(d), nil
+			if child == nil || d.ID > child.ID {
+				child = d
+			}
 		}
+	}
+	if child != nil {
+		return clone(child), nil
+	}
+
+	root, ok := m.rows[parentID]
+	if ok && root.Kind == "container" && root.ParentID == "" && root.Status != "deleted" && carriesSignature(root) {
+		return clone(root), nil
 	}
 
 	return nil, ErrNotFound
+}
+
+// carriesSignature mirrors the data layer's test for a signed row: signed here,
+// or nothing recorded that says it has no signature.
+func carriesSignature(d *Document) bool {
+	return d.HasSignatures == nil || *d.HasSignatures || d.SignedAt != nil
 }
 
 // GetLatestSignedPdfByChain returns the chain's current live signed PDF the caller
@@ -649,9 +691,9 @@ func (m *Memory) GetChain(_ context.Context, caller Caller, id string) (*Chain, 
 // this double cannot tell one caller a chain is signed and another that it is
 // not — the disagreement that made a completed signing render as a draft.
 //
-// The explicit "no signatures yet" marker a freshly bundled container carries is
-// not modelled by this double (the row type has no such field), so the kind
-// proxy stands in for it here.
+// These two listing facts do not read the "no signatures yet" marker a freshly
+// bundled container carries (HasSignatures); the kind proxy stands in for it
+// here. The head lookup does read it (carriesSignature).
 func chainHasSignatures(d *Document) bool {
 	return d.Kind != "source" || d.SignedAt != nil
 }

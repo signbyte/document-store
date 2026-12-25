@@ -63,6 +63,8 @@ func mapCode(proc, code, msg string) error {
 		return ErrChainLive
 	case strings.HasSuffix(code, ":not_bundleable"):
 		return ErrNotBundleable
+	case strings.HasSuffix(code, ":not_cosigner"):
+		return ErrNotCosigner
 	default:
 		return fmt.Errorf("store: %s: %s: %s", proc, code, msg)
 	}
@@ -123,6 +125,7 @@ func (p *Postgres) Insert(ctx context.Context, in InsertInput) (string, error) {
 	putOpt(body, "tenant_id", in.TenantID)
 	putOpt(body, "kind", in.Kind)
 	putOpt(body, "parent_id", in.ParentID)
+	putOpt(body, "caller_serial", in.CallerSerial)
 	putOpt(body, "filename", in.Filename)
 	putOpt(body, "storage_ref", in.StorageRef)
 	putOpt(body, "status", in.Status)
@@ -159,6 +162,8 @@ func (p *Postgres) ReplaceContainerBlob(ctx context.Context, in ReplaceInput) (*
 		"encryption_key_ref": in.EncryptionKeyRef,
 	}
 	putOpt(body, "preservation_class", in.PreservationClass)
+	putOpt(body, "caller_sub", in.Caller.Sub)
+	putOpt(body, "caller_serial", in.Caller.Serial)
 
 	data, err := p.call(ctx, "document.replace_container_blob", body)
 	if err != nil {

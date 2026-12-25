@@ -204,7 +204,8 @@ func TestGetChainReportsInPlaceSigningAsSignedHere(t *testing.T) {
 
 	// Sign it in place, the way the platform does.
 	if _, _, err := m.ReplaceContainerBlob(ctx, ReplaceInput{
-		ID: id, ExpectedHash: "h1", StorageRef: "blob/2", ContentHash: "h2", Size: 10,
+		Caller: Caller{Sub: "alice"},
+		ID:     id, ExpectedHash: "h1", StorageRef: "blob/2", ContentHash: "h2", Size: 10,
 	}); err != nil {
 		t.Fatalf("replace container blob: %v", err)
 	}

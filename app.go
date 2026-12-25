@@ -276,12 +276,15 @@ func (a *App) Start() error {
 	return a.App.Start()
 }
 
-// Stop releases backend resources, then stops the server.
+// Stop stops the server, then releases the backing store: the requests still
+// being served read and write it until the server has seen the last of them out.
 func (a *App) Stop() {
+	// Waits for the requests in flight.
+	a.App.Stop()
+
 	if a.store != nil {
 		a.store.Close()
 	}
-	a.App.Stop()
 }
 
 // Config returns the loaded configuration.

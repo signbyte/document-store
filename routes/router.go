@@ -159,6 +159,30 @@ func (r *router) reqCaller(ctx *azugo.Context) store.Caller {
 	}
 }
 
+// expectedHashField is the optional form field of the routes that replace a signed
+// head: the content hash of the document as the caller read it.
+const expectedHashField = "expectedHash"
+
+// writeHeadMoved refuses a replacement because the document is no longer the one
+// the caller named by its hash. Nothing has been stored.
+func (r *router) writeHeadMoved(ctx *azugo.Context) {
+	ctx.Error(pkerrors.NewProblem("err:document:headMoved",
+		pkerrors.WithStatus(fasthttp.StatusConflict),
+		pkerrors.WithTitle("Document changed since it was read"),
+		pkerrors.WithDetail("the document no longer has the expected hash; nothing was stored")))
+}
+
+// writeReplaceErr answers a failed replacement. A caller that named the hash it
+// read is told the head moved; one that did not gets the same answer as before.
+func (r *router) writeReplaceErr(ctx *azugo.Context, err error, expectedHash string) {
+	if expectedHash != "" && errors.Is(err, store.ErrChainAdvanced) {
+		r.writeHeadMoved(ctx)
+
+		return
+	}
+	r.writeStoreErr(ctx, err)
+}
+
 // writeStoreErr maps store/domain errors to the right HTTP status.
 func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 	switch {
@@ -176,6 +200,19 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 			pkerrors.WithStatus(fasthttp.StatusConflict),
 			pkerrors.WithTitle("Document changed since signing began"),
 			pkerrors.WithDetail("the document changed since signing began; reload the latest and retry")))
+	case errors.Is(err, store.ErrNotCosigner):
+		r.Audit().Denied(ctx, callerID(ctx), ScopeGroup+":cosign")
+		ctx.Error(pkerrors.NewProblem("err:document:forbidden",
+			pkerrors.WithStatus(fasthttp.StatusForbidden),
+			pkerrors.WithDetail("you may not sign this document; nothing was stored")))
+	case errors.Is(err, documents.ErrNotTheSameDocument):
+		// Whatever produced the bytes gave back something else than it was given:
+		// an integrity fault, refused before the stored document is touched.
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "replacement refused: "+err.Error())
+		ctx.Error(pkerrors.NewProblem("err:document:notTheSameDocument",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithTitle("The new file is not the same document"),
+			pkerrors.WithDetail(err.Error()+"; nothing was stored and the document is unchanged")))
 	case errors.Is(err, store.ErrNotBundleable):
 		ctx.Error(pkerrors.NewProblem("err:document:notBundleable",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),

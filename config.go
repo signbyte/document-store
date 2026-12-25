@@ -56,6 +56,12 @@ type Configuration struct {
 	// smaller than MaxFileBytes.
 	MaxAssembleBytes int64 `mapstructure:"max_assemble_bytes" validate:"required,gt=0"`
 
+	// MaxResultBytes caps a file that a signing service stores back: a signed or
+	// timestamped document, which is larger than the upload it was made from, or
+	// the signature container that completes one. Required, > 0, and not smaller
+	// than MaxFileBytes.
+	MaxResultBytes int64 `mapstructure:"max_result_bytes" validate:"required,gt=0"`
+
 	// FileWriteTimeout is the most a write of a stored file's bytes to the caller may
 	// take in all, from the moment the answer is ready: the ceiling of the write. The
 	// server's own write timeout (SERVER_WRITE_TIMEOUT, 10 seconds by default) is for
@@ -216,6 +222,7 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	// Upload + retention defaults.
 	v.SetDefault("max_file_bytes", 25*1024*1024)     // 25 MiB
 	v.SetDefault("max_assemble_bytes", 32*1024*1024) // 32 MiB
+	v.SetDefault("max_result_bytes", 64*1024*1024)   // 64 MiB
 	v.SetDefault("file_write_timeout", 10*time.Minute)
 	v.SetDefault("file_write_stall", 30*time.Second)
 	v.SetDefault("file_write_min_rate", 16384) // bytes per second
@@ -236,6 +243,7 @@ func (c *Configuration) Bind(_ string, v *viper.Viper) {
 	_ = v.BindEnv("document_store_dsn", "DOCUMENT_STORE_DSN")
 	_ = v.BindEnv("max_file_bytes", "MAX_FILE_BYTES")
 	_ = v.BindEnv("max_assemble_bytes", "MAX_ASSEMBLE_BYTES")
+	_ = v.BindEnv("max_result_bytes", "MAX_RESULT_BYTES")
 	_ = v.BindEnv("file_write_timeout", "FILE_WRITE_TIMEOUT")
 	_ = v.BindEnv("file_write_stall", "FILE_WRITE_STALL")
 	_ = v.BindEnv("file_write_min_rate", "FILE_WRITE_MIN_RATE")
@@ -306,6 +314,9 @@ func (c *Configuration) Validate(valid *validation.Validate) error {
 
 	if c.MaxAssembleBytes < c.MaxFileBytes {
 		return errors.New("MAX_ASSEMBLE_BYTES is smaller than MAX_FILE_BYTES: raise MAX_ASSEMBLE_BYTES to at least MAX_FILE_BYTES")
+	}
+	if c.MaxResultBytes < c.MaxFileBytes {
+		return errors.New("MAX_RESULT_BYTES is smaller than MAX_FILE_BYTES: raise MAX_RESULT_BYTES to at least MAX_FILE_BYTES")
 	}
 
 	return c.validateMembership()
@@ -393,7 +404,6 @@ func (c *Configuration) GDPRConfig() gdpr.Configuration {
 		Scope:            c.AccessAuditScope,
 		Timeout:          gdpr.DefaultTimeout,
 		OutboxCapacity:   gdpr.DefaultOutboxCapacity,
-		MaxRetries:       gdpr.DefaultMaxRetries,
 		RetryBackoff:     gdpr.DefaultRetryBackoff,
 		BreakerThreshold: gdpr.DefaultBreakerThreshold,
 		BreakerCooldown:  gdpr.DefaultBreakerCooldown,

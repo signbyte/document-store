@@ -159,7 +159,11 @@ func TestBundleFirstSignatureFlipsSigned(t *testing.T) {
 		t.Fatalf("Bundle: %v", err)
 	}
 
-	signed, err := svc.ReplaceContainer(ctx, bundle.ID, bundle.ContentHash, []byte("signed container bytes"))
+	_, unsigned, err := svc.Content(ctx, bundle.ID, owner)
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	signed, err := svc.ReplaceContainer(ctx, store.Caller{Sub: "owner-1"}, bundle, bundle.ContentHash, unsigned, withSignature(t, unsigned))
 	if err != nil {
 		t.Fatalf("ReplaceContainer onto bundle: %v", err)
 	}
@@ -189,7 +193,11 @@ func TestBundleChainClassificationAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Bundle: %v", err)
 	}
-	if _, err := svc.ReplaceContainer(ctx, bundle.ID, bundle.ContentHash, []byte("signed bytes")); err != nil {
+	_, unsigned, err := svc.Content(ctx, bundle.ID, owner)
+	if err != nil {
+		t.Fatalf("Content: %v", err)
+	}
+	if _, err := svc.ReplaceContainer(ctx, store.Caller{Sub: "owner-1"}, bundle, bundle.ContentHash, unsigned, withSignature(t, unsigned)); err != nil {
 		t.Fatalf("ReplaceContainer: %v", err)
 	}
 

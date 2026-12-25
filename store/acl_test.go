@@ -194,7 +194,8 @@ func TestReplaceContainerBlobKeepLatestAndCAS(t *testing.T) {
 
 	before := len(m.rows)
 	doc, old, err := m.ReplaceContainerBlob(ctx, ReplaceInput{
-		ID: cont, ExpectedHash: "H1", StorageRef: "obj-v2", ContentHash: "H2", Size: 9, EncryptionKeyRef: "k2",
+		Caller: Caller{Sub: "alice"},
+		ID:     cont, ExpectedHash: "H1", StorageRef: "obj-v2", ContentHash: "H2", Size: 9, EncryptionKeyRef: "k2",
 	})
 	if err != nil {
 		t.Fatalf("replace: %v", err)
@@ -214,14 +215,16 @@ func TestReplaceContainerBlobKeepLatestAndCAS(t *testing.T) {
 
 	// Stale CAS: the head is now H2, so a replace expecting H1 is rejected.
 	if _, _, err := m.ReplaceContainerBlob(ctx, ReplaceInput{
-		ID: cont, ExpectedHash: "H1", StorageRef: "obj-v3", ContentHash: "H3", Size: 9, EncryptionKeyRef: "k3",
+		Caller: Caller{Sub: "alice"},
+		ID:     cont, ExpectedHash: "H1", StorageRef: "obj-v3", ContentHash: "H3", Size: 9, EncryptionKeyRef: "k3",
 	}); !errors.Is(err, ErrChainAdvanced) {
 		t.Fatalf("stale CAS: err=%v want ErrChainAdvanced", err)
 	}
 
 	// Unknown id → not found.
 	if _, _, err := m.ReplaceContainerBlob(ctx, ReplaceInput{
-		ID: "no-such-id", ExpectedHash: "H2", StorageRef: "x", ContentHash: "y", Size: 1, EncryptionKeyRef: "z",
+		Caller: Caller{Sub: "alice"},
+		ID:     "no-such-id", ExpectedHash: "H2", StorageRef: "x", ContentHash: "y", Size: 1, EncryptionKeyRef: "z",
 	}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown id: err=%v want ErrNotFound", err)
 	}
