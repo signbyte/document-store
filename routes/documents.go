@@ -1,7 +1,9 @@
 package routes
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -475,6 +477,9 @@ type resultFreezeRequest struct {
 	Frozen *bool `json:"frozen" validate:"required"`
 }
 
+// Validate implements azugo.Validator.
+func (r *resultFreezeRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
 // resultFreeze sets/clears the chain-level download freeze. The workflow
 // service — the same grant-scope authority that administers the chain ACL —
 // freezes the signed result at send and lifts it at the workflow's terminal
@@ -509,6 +514,137 @@ func (r *router) resultFreeze(ctx *azugo.Context) {
 	}
 
 	ctx.StatusCode(fasthttp.StatusNoContent)
+}
+
+// signingHoldRequest takes a chain for one signing.
+type signingHoldRequest struct {
+	Holder string `json:"holder" validate:"required,max=64"`
+	Freeze *bool  `json:"freeze" validate:"required"`
+}
+
+// Validate implements azugo.Validator.
+func (r *signingHoldRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
+// signingReleaseRequest ends a signing's hold.
+type signingReleaseRequest struct {
+	Holder  string `json:"holder" validate:"required,max=64"`
+	Unnamed bool   `json:"unnamed"`
+	// HeldAt names one hold: a chain held since another instant is left as it is.
+	HeldAt time.Time `json:"heldAt"`
+}
+
+// Validate implements azugo.Validator.
+func (r *signingReleaseRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
+// signingHold takes a document's chain for one signing. The same authority as
+// the result freeze is the gate. A chain another signing holds is refused, and
+// the refusal names that holder and since when, so that the workflow service can
+// judge whether it still stands. No other answer names a holder.
+//
+// @operationId HoldForSigning
+// @title Take a document for a signing
+// @description Take a document's chain for one signing, so that it is out in one signing at a time. freeze also locks the signed result; freeze=false leaves the lock as it is. The same holder again succeeds. Bounded to the workflow service.
+// @param id path string true "Document ID (resolved to its chain root)"
+// @param SigningHoldRequest body signingHoldRequest true "The holder (1 to 64 characters) and whether to lock the signed result"
+// @success 200 {object} response.SigningHold "Held by this holder"
+// @failure 403 {empty} "Forbidden"
+// @failure 404 string string "Document not found"
+// @failure 409 string string "Out in another signing (err:document:inAnotherSigning), with members holder and heldAt (RFC 3339); both absent when the result is frozen and nobody is named"
+// @failure 422 string string "Invalid request"
+// @resource Documents
+// @route /api/v1/documents/{id}/signing-hold [post].
+func (r *router) signingHold(ctx *azugo.Context) {
+	if !r.requireScope(ctx, LevelGrant) {
+		return
+	}
+
+	var req signingHoldRequest
+	if err := ctx.Body.JSON(&req); err != nil { // auto-validates
+		ctx.Error(err)
+
+		return
+	}
+
+	if err := r.Documents().HoldForSigning(ctx, ctx.Params.String("id"), req.Holder, *req.Freeze); err != nil {
+		r.writeStoreErr(ctx, err)
+
+		var held *store.HeldError
+		if errors.As(err, &held) {
+			addHolder(ctx, held)
+		}
+
+		return
+	}
+
+	ctx.JSON(response.SigningHold{Held: true})
+}
+
+// addHolder adds, to the refusal already rendered, who holds the chain (holder)
+// and since when (heldAt); nothing when nobody is named. The platform's problem
+// body has no members of its own for them, and its log line carries neither.
+// Only the refusal of a hold calls this.
+func addHolder(ctx *azugo.Context, held *store.HeldError) {
+	if held.Holder == "" {
+		return
+	}
+
+	body := map[string]json.RawMessage{}
+	err := json.Unmarshal(ctx.Response().Body(), &body)
+	if err == nil {
+		body["holder"], err = json.Marshal(held.Holder)
+	}
+	if err == nil && !held.HeldAt.IsZero() {
+		body["heldAt"], err = json.Marshal(held.HeldAt)
+	}
+	var out []byte
+	if err == nil {
+		out, err = json.Marshal(body)
+	}
+	if err != nil {
+		// The refusal stands without the two members.
+		ctx.Log().Error("the holder could not be added to the refusal", zap.Error(err))
+
+		return
+	}
+
+	ctx.Raw(out)
+}
+
+// signingRelease ends a signing's hold on a document's chain and lifts the
+// freeze. A chain held by another signing, or frozen with nobody named when
+// unnamed is not set, is left as it is, which is a success with released=false.
+//
+// @operationId ReleaseFromSigning
+// @title Let a document go from a signing
+// @description End a signing's hold on a document's chain and unlock the signed result. A freeze with nobody named is lifted only with unnamed=true. released=false means nothing was changed: another signing holds the chain, or it is frozen with nobody named and unnamed was left out. Bounded to the workflow service.
+// @param id path string true "Document ID (resolved to its chain root)"
+// @param SigningReleaseRequest body signingReleaseRequest true "The holder (1 to 64 characters) and, optionally, unnamed"
+// @success 200 {object} response.SigningRelease "Whether the chain was released"
+// @failure 403 {empty} "Forbidden"
+// @failure 404 string string "Document not found"
+// @failure 422 string string "Invalid request"
+// @resource Documents
+// @route /api/v1/documents/{id}/signing-release [post].
+func (r *router) signingRelease(ctx *azugo.Context) {
+	if !r.requireScope(ctx, LevelGrant) {
+		return
+	}
+
+	var req signingReleaseRequest
+	if err := ctx.Body.JSON(&req); err != nil { // auto-validates
+		ctx.Error(err)
+
+		return
+	}
+
+	released, err := r.Documents().ReleaseFromSigning(ctx, ctx.Params.String("id"), req.Holder, req.Unnamed, req.HeldAt)
+	if err != nil {
+		r.writeStoreErr(ctx, err)
+
+		return
+	}
+
+	ctx.JSON(response.SigningRelease{Released: released})
 }
 
 // chainRetention reports how long the chain's bytes remain downloadable. The
@@ -653,6 +789,9 @@ func (r *router) grantACL(ctx *azugo.Context) {
 // @operationId CompleteContainer
 // @accept multipart/form-data
 // @param container formData file true "The fileless.asice returned by LVRTC"
+// @param expectedHash formData string false "Content hash of the document as the caller read it; refused if it has changed"
+// @failure 409 string string "The head moved (only with expectedHash), or the chain advanced"
+// @failure 422 string string "The container cannot be completed, or the result is not the same document"
 // @route /api/v1/documents/{id}/complete [post].
 func (r *router) complete(ctx *azugo.Context) {
 	if !r.requireScope(ctx, LevelWrite) {
@@ -661,10 +800,17 @@ func (r *router) complete(ctx *azugo.Context) {
 	caller := callerID(ctx)
 	id := ctx.Params.String("id")
 
-	r.limitUpload(ctx)
+	r.limitResult(ctx)
 
-	_, fileless, ok := r.readRequiredFile(ctx, "container")
+	_, fileless, ok := r.readResultFile(ctx, "container")
 	if !ok {
+		return
+	}
+
+	expected, err := r.formField(ctx, expectedHashField)
+	if err != nil {
+		ctx.Error(err)
+
 		return
 	}
 
@@ -684,7 +830,12 @@ func (r *router) complete(ctx *azugo.Context) {
 	// signature as a parallel co-signature inside it rather than wrapping the whole
 	// container as a new data object (which would nest a container in a container).
 	if srcDoc.Kind == "container" {
-		r.coSignInto(ctx, caller, srcDoc, srcBytes, fileless)
+		r.coSignInto(ctx, caller, srcDoc, srcBytes, fileless, expected)
+
+		return
+	}
+	if expected != "" && srcDoc.ContentHash != expected {
+		r.writeHeadMoved(ctx)
 
 		return
 	}
@@ -748,15 +899,35 @@ func (r *router) complete(ctx *azugo.Context) {
 
 		return
 	}
-	r.coSignInto(ctx, caller, winnerDoc, winnerBytes, fileless)
+	r.coSignInto(ctx, caller, winnerDoc, winnerBytes, fileless, expected)
 }
 
 // coSignInto merges the signer's fileless result as a parallel co-signature into an
 // existing container, then keep-latest-replaces the one container per chain in place
 // (write new bytes → optimistic CAS on its current hash → drop the old blob). A
 // concurrent co-sign that advanced the chain first yields chain_advanced (409), for
-// the caller to reload the latest and retry. Writes the HTTP response.
-func (r *router) coSignInto(ctx *azugo.Context, caller string, contDoc *store.Document, contBytes, fileless []byte) {
+// the caller to reload the latest and retry. A caller that sent expected is
+// refused with headMoved instead, unless the container still has that hash.
+// A result the container already holds is answered as stored, and nothing is
+// written. Writes the HTTP response.
+func (r *router) coSignInto(ctx *azugo.Context, caller string, contDoc *store.Document, contBytes, fileless []byte, expected string) {
+	// This signature was stored before and the caller did not learn of it: its
+	// answer was lost, or it asked twice. Merging it again would put one signing
+	// into the container twice, and by now its hash is not the one the caller read.
+	if packaging.HoldsSignatures(contBytes, fileless) {
+		r.Audit().IngestOutcome(ctx, caller, true)
+		r.writeContainer(ctx, contDoc)
+
+		return
+	}
+	// Checked against the row these bytes were read from, and the swap below is
+	// made against that same hash.
+	if expected != "" && contDoc.ContentHash != expected {
+		r.writeHeadMoved(ctx)
+
+		return
+	}
+
 	completed, cerr := packaging.CoSign(contBytes, fileless)
 	if cerr != nil {
 		r.Audit().IntegrityFailure(ctx, caller, "asice co-sign failed: "+cerr.Error())
@@ -767,15 +938,20 @@ func (r *router) coSignInto(ctx *azugo.Context, caller string, contDoc *store.Do
 		return
 	}
 
-	doc, rerr := r.Documents().ReplaceContainer(ctx, contDoc.ID, contDoc.ContentHash, completed)
+	doc, rerr := r.Documents().ReplaceContainer(ctx, r.reqCaller(ctx), contDoc, contDoc.ContentHash, contBytes, completed)
 	if rerr != nil {
-		r.writeStoreErr(ctx, rerr)
+		r.writeReplaceErr(ctx, rerr, expected)
 
 		return
 	}
 
 	r.Audit().IngestOutcome(ctx, caller, true)
 	r.Audit().Uploaded(ctx, caller, doc)
+	r.writeContainer(ctx, doc)
+}
+
+// writeContainer answers 201 with the chain's container.
+func (r *router) writeContainer(ctx *azugo.Context, doc *store.Document) {
 	ctx.StatusCode(fasthttp.StatusCreated)
 	ctx.JSON(&response.Container{ContainerID: doc.ID, ContentHash: doc.ContentHash, Mime: doc.Mime, Size: doc.Size})
 }
@@ -933,6 +1109,7 @@ type bundleRequest struct {
 // @title Bundle documents
 // @description Package two or more of the caller's unsigned source documents into one unsigned ASiC-E container (the multi-document bundle), absorbing the loose sources.
 // @success 201 DocumentResponse response.Document "The bundle container row"
+// @failure 409 string string "A document is out for signing (err:document:outForSigning)"
 // @failure 422 string string "A document is not bundleable"
 // @resource Documents
 // @route /api/v1/documents/bundle [post].
@@ -986,6 +1163,7 @@ type rebundleRequest struct {
 // @title Rebundle an unsigned bundle
 // @description Rebuild an unsigned multi-document bundle from the given entries (existing inner files by name, new sources by id) in final order.
 // @success 200 DocumentResponse response.Document "The updated bundle row"
+// @failure 409 string string "The bundle or a source is out for signing (err:document:outForSigning)"
 // @failure 422 string string "Not an unsigned bundle / entry not bundleable"
 // @resource Documents
 // @route /api/v1/documents/{id}/rebundle [post].
@@ -1185,9 +1363,9 @@ func (r *router) addSignature(ctx *azugo.Context) {
 	caller := callerID(ctx)
 	id := ctx.Params.String("id")
 
-	r.limitUpload(ctx)
+	r.limitResult(ctx)
 
-	_, sig, ok := r.readRequiredFile(ctx, "signature")
+	_, sig, ok := r.readResultFile(ctx, "signature")
 	if !ok {
 		return
 	}
@@ -1211,7 +1389,7 @@ func (r *router) addSignature(ctx *azugo.Context) {
 
 	// keep-latest: replace the container's bytes in place (CAS on its current
 	// hash) rather than piling a new row.
-	doc, err := r.Documents().ReplaceContainer(ctx, id, contDoc.ContentHash, updated)
+	doc, err := r.Documents().ReplaceContainer(ctx, r.reqCaller(ctx), contDoc, contDoc.ContentHash, contBytes, updated)
 	if err != nil {
 		r.writeStoreErr(ctx, err)
 
@@ -1250,10 +1428,12 @@ func (r *router) addSignature(ctx *azugo.Context) {
 // @param id path string true "Parent document id (the chain root / source, or the prior signed document)"
 // @param signed formData file true "The finished signed document bytes"
 // @param mime formData string false "MIME type override (else the part's Content-Type)"
+// @param expectedHash formData string false "Content hash of the document the signature was made on; refused if the head has changed"
 // @success 201 SignedDocumentResponse response.SignedDocument "Stored"
 // @failure 400 string string "Invalid upload"
 // @failure 404 string string "Parent not found"
-// @failure 409 string string "Chain advanced (a signed document already exists for this chain)"
+// @failure 409 string string "Chain advanced (a signed document already exists for this chain), or the head moved (only with expectedHash)"
+// @failure 422 string string "Not a PDF, or not the same document as the one it would replace"
 // @resource Documents
 // @route /api/v1/documents/{id}/signed [post].
 func (r *router) storeSigned(ctx *azugo.Context) {
@@ -1263,9 +1443,9 @@ func (r *router) storeSigned(ctx *azugo.Context) {
 	caller := callerID(ctx)
 	id := ctx.Params.String("id")
 
-	r.limitUpload(ctx)
+	r.limitResult(ctx)
 
-	fh, data, ok := r.readRequiredFile(ctx, "signed")
+	fh, data, ok := r.readResultFile(ctx, "signed")
 	if !ok {
 		return
 	}
@@ -1282,6 +1462,13 @@ func (r *router) storeSigned(ctx *azugo.Context) {
 	}
 	if mime == "" {
 		mime = fh.Header.Get("Content-Type")
+	}
+
+	expected, err := r.formField(ctx, expectedHashField)
+	if err != nil {
+		ctx.Error(err)
+
+		return
 	}
 
 	// Read the parent for lineage + preservation class (ACL-authorized: the signer
@@ -1305,7 +1492,12 @@ func (r *router) storeSigned(ctx *azugo.Context) {
 	// The mirror of /complete's container branch (which co-signs into an existing
 	// container), minus the merge — a PDF signature arrives already embedded.
 	if parent.Kind == "pdf" {
-		r.supersedeSignedPdf(ctx, caller, chainRoot, data)
+		r.supersedeSignedPdf(ctx, caller, chainRoot, expected, data)
+
+		return
+	}
+	if expected != "" && parent.ContentHash != expected {
+		r.writeHeadMoved(ctx)
 
 		return
 	}
@@ -1330,7 +1522,7 @@ func (r *router) storeSigned(ctx *azugo.Context) {
 		// concurrent advance → 409, the caller re-resolves + re-signs (an embedded
 		// PDF signature cannot be merged).
 		if errors.Is(err, store.ErrChainAdvanced) {
-			r.supersedeSignedPdf(ctx, caller, chainRoot, data)
+			r.supersedeSignedPdf(ctx, caller, chainRoot, expected, data)
 
 			return
 		}
@@ -1418,8 +1610,9 @@ func (r *router) signedFormIsPdf(ctx *azugo.Context, caller string, data []byte)
 // the merge (a PDF co-signature is embedded by the provider, not merged here). The CAS
 // is on the head's current content hash; the chain lock guarantees the head is the one
 // the caller signed on top of, so a mismatch means a concurrent advance → 409 to retry.
-// Writes the HTTP response.
-func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot string, data []byte) {
+// A caller that names the hash it signed on top of (expected) is held to it: the
+// head having any other is headMoved. Writes the HTTP response.
+func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot, expected string, data []byte) {
 	head, err := r.Documents().GetLatestSignedPdfByChain(ctx, chainRoot, r.reqCaller(ctx))
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
@@ -1428,7 +1621,7 @@ func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot string
 		return
 	}
 
-	doc, err := r.Documents().ReplaceContainer(ctx, head.ID, head.ContentHash, data)
+	_, current, err := r.Documents().Content(ctx, head.ID, r.reqCaller(ctx))
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
 		r.writeStoreErr(ctx, err)
@@ -1436,9 +1629,44 @@ func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot string
 		return
 	}
 
+	// This very file was stored before and the caller did not learn of it: its answer
+	// was lost, or it asked twice. A signed PDF is only ever added to, so a head that
+	// begins with these bytes holds this signature, whatever came after it. Refusing it
+	// would have the person sign a second time.
+	if bytes.HasPrefix(current, data) {
+		r.Audit().IngestOutcome(ctx, caller, true)
+		r.writeSignedPdf(ctx, head)
+
+		return
+	}
+
+	if expected != "" && head.ContentHash != expected {
+		r.Audit().IngestOutcome(ctx, caller, false)
+		r.writeHeadMoved(ctx)
+
+		return
+	}
+
+	doc, err := r.Documents().ReplaceContainer(ctx, r.reqCaller(ctx), head, head.ContentHash, current, data)
+	if err != nil {
+		r.Audit().IngestOutcome(ctx, caller, false)
+		r.writeReplaceErr(ctx, err, expected)
+
+		return
+	}
+
 	r.Audit().IngestOutcome(ctx, caller, true)
 	r.Audit().Uploaded(ctx, caller, doc)
+	r.writeSignedPdf(ctx, doc)
 
+	// Rolling-extension-on-sign (best effort): roll the chain root forward.
+	if err := r.Documents().ExtendRetention(ctx, chainRoot, caller); err != nil {
+		ctx.Log().Warn("extend retention on co-sign supersede failed", zap.Error(err))
+	}
+}
+
+// writeSignedPdf answers 201 with the chain's signed PDF.
+func (r *router) writeSignedPdf(ctx *azugo.Context, doc *store.Document) {
 	ctx.StatusCode(fasthttp.StatusCreated)
 	ctx.JSON(&response.SignedDocument{
 		SignedDocumentID: doc.ID,
@@ -1446,11 +1674,6 @@ func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot string
 		Mime:             doc.Mime,
 		Size:             doc.Size,
 	})
-
-	// Rolling-extension-on-sign (best effort): roll the chain root forward.
-	if err := r.Documents().ExtendRetention(ctx, chainRoot, caller); err != nil {
-		ctx.Log().Warn("extend retention on co-sign supersede failed", zap.Error(err))
-	}
 }
 
 // storeArchived replaces a signed head's bytes in place with its
@@ -1459,16 +1682,19 @@ func (r *router) supersedeSignedPdf(ctx *azugo.Context, caller, chainRoot string
 // both signed forms (an ASiC-E container and a signed PDF); a plain source has
 // nothing to archive. The swap is an optimistic CAS on the head's current
 // content hash, so a concurrent co-sign wins cleanly (409 to retry on the new
-// head). The prior blob is destroyed on success.
+// head). A caller that sends expectedHash is held to the hash it read, and is
+// answered headMoved. The new file has to be the same document as the old one.
+// The prior blob is destroyed on success.
 //
 // @operationId StoreArchivedDocument
 // @title Store the archive-timestamped form of a signed document
 // @param id path string true "The signed head document id (container or signed PDF)"
 // @accept multipart/form-data
+// @param expectedHash formData string false "Content hash of the document as the caller read it; refused if the head has changed"
 // @success 200 Archived response.Archived "Replaced in place"
 // @failure 404 string string "Not found / not on the chain ACL"
-// @failure 409 string string "Chain advanced (the head changed since the archive began)"
-// @failure 422 string string "Not a signed document (a source cannot be archived)"
+// @failure 409 string string "Chain advanced, or the head moved (only with expectedHash)"
+// @failure 422 string string "Not a signed document (a source cannot be archived), or not the same document"
 // @resource Documents
 // @route /api/v1/documents/{id}/archived [post].
 func (r *router) storeArchived(ctx *azugo.Context) {
@@ -1477,23 +1703,37 @@ func (r *router) storeArchived(ctx *azugo.Context) {
 	}
 	id := ctx.Params.String("id")
 
-	r.limitUpload(ctx)
+	r.limitResult(ctx)
 
-	_, data, ok := r.readRequiredFile(ctx, "archived")
+	_, data, ok := r.readResultFile(ctx, "archived")
 	if !ok {
 		return
 	}
 
-	head, err := r.Documents().Get(ctx, id, r.reqCaller(ctx))
+	expected, err := r.formField(ctx, expectedHashField)
+	if err != nil {
+		ctx.Error(err)
+
+		return
+	}
+
+	// The stored bytes are read too: the new file is compared with them.
+	head, current, err := r.Documents().Content(ctx, id, r.reqCaller(ctx))
+	if head != nil && head.Kind == "source" {
+		ctx.Error(pkerrors.NewProblem("err:document:notSigned",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithDetail("only a signed document can carry an archive timestamp")))
+
+		return
+	}
 	if err != nil {
 		r.writeStoreErr(ctx, err)
 
 		return
 	}
-	if head.Kind == "source" {
-		ctx.Error(pkerrors.NewProblem("err:document:notSigned",
-			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("only a signed document can carry an archive timestamp")))
+
+	if expected != "" && head.ContentHash != expected {
+		r.writeHeadMoved(ctx)
 
 		return
 	}
@@ -1504,12 +1744,11 @@ func (r *router) storeArchived(ctx *azugo.Context) {
 	// untouched and a swapped document is always recorded as archive-timestamped.
 	// Without the fact the only trace is the swapped bytes — indistinguishable
 	// from an ordinary co-sign replace — and the activity trail could not show
-	// the timestamp after a reload. Whoever the access list lets read the head may
-	// add the archive timestamp: a co-signer holds the same document as the
-	// uploader.
-	doc, err := r.Documents().ReplaceContainerArchived(ctx, head.ID, head.ContentHash, data)
+	// the timestamp after a reload. Whoever may sign the chain may add the
+	// archive timestamp: a co-signer holds the same document as the uploader.
+	doc, err := r.Documents().ReplaceContainerArchived(ctx, r.reqCaller(ctx), head, head.ContentHash, current, data)
 	if err != nil {
-		r.writeStoreErr(ctx, err)
+		r.writeReplaceErr(ctx, err, expected)
 
 		return
 	}
@@ -1625,8 +1864,21 @@ func (r *router) storeContainer(ctx *azugo.Context, caller, parentID, presv, fil
 
 // ---- multipart helpers ------------------------------------------------------
 
-// readRequiredFile reads a single required uploaded file, enforcing MAX_FILE_BYTES.
+// readRequiredFile reads a person's upload, enforcing MAX_FILE_BYTES.
 func (r *router) readRequiredFile(ctx *azugo.Context, field string) (*multipart.FileHeader, []byte, bool) {
+	return r.readCappedFile(ctx, field, r.Config().MaxFileBytes, "MAX_FILE_BYTES")
+}
+
+// readResultFile reads a file a signing service stores back, enforcing
+// MAX_RESULT_BYTES: a signed form is larger than the upload it was made from, so
+// the upload's limit would refuse the signature of the largest upload.
+func (r *router) readResultFile(ctx *azugo.Context, field string) (*multipart.FileHeader, []byte, bool) {
+	return r.readCappedFile(ctx, field, r.Config().MaxResultBytes, "MAX_RESULT_BYTES")
+}
+
+// readCappedFile reads a single required uploaded file of at most limit bytes; a
+// refusal names the setting the limit comes from.
+func (r *router) readCappedFile(ctx *azugo.Context, field string, limit int64, setting string) (*multipart.FileHeader, []byte, bool) {
 	fh, err := ctx.Form.FileOptional(field)
 	if err != nil {
 		r.recordCapIfTooLarge(ctx, err)
@@ -1641,12 +1893,12 @@ func (r *router) readRequiredFile(ctx *azugo.Context, field string) (*multipart.
 
 		return nil, nil, false
 	}
-	if fh.Size > r.Config().MaxFileBytes {
+	if fh.Size > limit {
 		r.Audit().CapExceeded(ctx, callerID(ctx))
 		ctx.Error(pkerrors.NewProblem("err:document:fileTooLarge",
 			pkerrors.WithStatus(fasthttp.StatusRequestEntityTooLarge),
 			pkerrors.WithTitle("File too large"),
-			pkerrors.WithDetail(field+" exceeds MAX_FILE_BYTES")))
+			pkerrors.WithDetail(field+" exceeds "+setting)))
 
 		return nil, nil, false
 	}
@@ -1733,6 +1985,11 @@ const multipartOverhead = 64 * 1024
 // before the route's first form read.
 func (r *router) limitUpload(ctx *azugo.Context) {
 	ctx.SetMaxBodySize(int(r.Config().MaxFileBytes) + multipartOverhead)
+}
+
+// limitResult is limitUpload for a route a signing service stores a file through.
+func (r *router) limitResult(ctx *azugo.Context) {
+	ctx.SetMaxBodySize(int(r.Config().MaxResultBytes) + multipartOverhead)
 }
 
 // readMultipartFile reads an uploaded file fully into memory.

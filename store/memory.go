@@ -18,6 +18,16 @@ type Memory struct {
 	mu   sync.Mutex
 	rows map[string]*Document
 	acl  []aclGrant
+	// held names, by chain root, the signing that holds the chain. It is kept
+	// beside the rows so that no read of a document can carry it.
+	held map[string]memoryHold
+}
+
+// memoryHold is one signing's hold on a chain: its holder and when it was last
+// taken.
+type memoryHold struct {
+	holder string
+	at     time.Time
 }
 
 // aclGrant mirrors one document.document_acl row: standing access to a chain
@@ -30,7 +40,9 @@ type aclGrant struct {
 }
 
 // NewMemory returns an empty in-memory store.
-func NewMemory() *Memory { return &Memory{rows: map[string]*Document{}} }
+func NewMemory() *Memory {
+	return &Memory{rows: map[string]*Document{}, held: map[string]memoryHold{}}
+}
 
 // chainRootID is a document's chain root: its parent (every co-signed container
 // keeps the original source as parent) or itself when it is the root.
@@ -42,16 +54,18 @@ func chainRootID(d *Document) string {
 	return d.ID
 }
 
-// tenantMatches mirrors the organisation check the read procedures apply: a
-// caller acting as a product may only reach rows of the organisation it is
-// acting for. It is a second lock on a door the principal already closes, and
+// judgedFor mirrors the organisation check the read procedures apply: a caller
+// acting as a product has its right as a product only on rows of the
+// organisation it is acting for. On any other row that right alone is switched
+// off, and what the account holds in its own name or by identity code is judged
+// as for anyone. It is a second lock on a door the principal already closes, and
 // it is the one that still holds if a principal is ever written differently.
-func tenantMatches(d *Document, caller Caller) bool {
-	if caller.Product == "" {
-		return true
+func judgedFor(d *Document, caller Caller) Caller {
+	if caller.Product != "" && d.TenantID != caller.Tenant {
+		caller.Product = ""
 	}
 
-	return d.TenantID == caller.Tenant
+	return caller
 }
 
 // allows mirrors document.acl_allows: true when the caller holds right on the
@@ -87,6 +101,13 @@ func hasRight(rights []string, want string) bool {
 	return false
 }
 
+// maySign mirrors the check the procedures make before a signed file is stored or
+// replaced: `cosign` on the chain, as the subject or by identity code. A product's
+// right never counts: signing is a person's act.
+func (m *Memory) maySign(chainRoot string, caller Caller) bool {
+	return m.allows(chainRoot, Caller{Sub: caller.Sub, Serial: caller.Serial}, "cosign")
+}
+
 // Close is a no-op for the in-memory backend.
 func (m *Memory) Close() {}
 
@@ -107,6 +128,15 @@ func (m *Memory) Insert(_ context.Context, in InsertInput) (string, error) {
 	kind := in.Kind
 	if kind == "" {
 		kind = "source"
+	}
+	if in.ParentID != "" {
+		root := in.ParentID
+		if parent, ok := m.rows[in.ParentID]; ok {
+			root = chainRootID(parent)
+		}
+		if !m.maySign(root, Caller{Sub: in.Owner, Serial: in.CallerSerial}) {
+			return "", ErrNotCosigner
+		}
 	}
 	// One live signed artifact per chain, per form: a second concurrent creation
 	// from the same source loses so the caller re-resolves the current one (a
@@ -204,6 +234,9 @@ func (m *Memory) ReplaceContainerBlob(_ context.Context, in ReplaceInput) (*Docu
 	if !ok || d.Status == "deleted" || d.Kind == "source" {
 		return nil, nil, ErrNotFound
 	}
+	if !m.maySign(chainRootID(d), in.Caller) {
+		return nil, nil, ErrNotCosigner
+	}
 	if d.ContentHash != in.ExpectedHash {
 		return nil, nil, ErrChainAdvanced
 	}
@@ -246,6 +279,18 @@ func (m *Memory) absorbSource(id, owner string) (*Document, error) {
 	return d, nil
 }
 
+// anyOut reports whether a signing holds the chain of any of the documents,
+// which then cannot be changed. The caller holds the lock.
+func (m *Memory) anyOut(docs []*Document) bool {
+	for _, d := range docs {
+		if _, held := m.held[chainRootID(d)]; held {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Bundle inserts the unsigned container row and absorbs (hard-deletes) the
 // loose sources + their ACL entries, mirroring document.bundle_sources.
 func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef, error) {
@@ -269,6 +314,11 @@ func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef,
 		docs = append(docs, d)
 	}
 
+	// Judged after the ownership checks, as document.bundle_sources does.
+	if m.anyOut(docs) {
+		return "", nil, ErrOutForSigning
+	}
+
 	id := ulid.Make().String()
 	now := time.Now().UTC()
 	presv := in.PreservationClass
@@ -276,7 +326,9 @@ func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef,
 		presv = "none"
 	}
 	retention := in.RetentionUntil
+	unsigned := false
 	m.rows[id] = &Document{
+		HasSignatures:     &unsigned,
 		ID:                id,
 		Owner:             in.Owner,
 		TenantID:          in.TenantID,
@@ -341,6 +393,9 @@ func (m *Memory) Rebundle(_ context.Context, in RebundleInput) (*Document, *Purg
 		}
 		docs = append(docs, src)
 	}
+	if m.anyOut(append([]*Document{d}, docs...)) {
+		return nil, nil, nil, ErrOutForSigning
+	}
 
 	old := &PurgedRef{ID: d.ID, StorageRef: d.StorageRef, EncryptionKeyRef: d.EncryptionKeyRef}
 	d.StorageRef = in.StorageRef
@@ -348,6 +403,8 @@ func (m *Memory) Rebundle(_ context.Context, in RebundleInput) (*Document, *Purg
 	d.Size = in.Size
 	d.EncryptionKeyRef = in.EncryptionKeyRef
 	d.InnerFiles = in.InnerFiles
+	unsigned := false
+	d.HasSignatures = &unsigned
 	d.UpdatedAt = time.Now().UTC()
 
 	absorbed := make([]PurgedRef, 0, len(docs))
@@ -404,7 +461,7 @@ func (m *Memory) Get(_ context.Context, id string, caller Caller) (*Document, er
 	defer m.mu.Unlock()
 
 	d, ok := m.rows[id]
-	if !ok || !m.allows(chainRootID(d), caller, "read") || !tenantMatches(d, caller) {
+	if !ok || !m.allows(chainRootID(d), judgedFor(d, caller), "read") {
 		return nil, ErrNotFound
 	}
 
@@ -418,8 +475,10 @@ func (m *Memory) Get(_ context.Context, id string, caller Caller) (*Document, er
 	return out, nil
 }
 
-// GetContainerByParent returns the chain's single container the caller may read,
-// or ErrNotFound (no container yet, or the caller is not on the chain ACL).
+// GetContainerByParent returns the container that is the chain's head — a child
+// of the root first, else the root itself when it is a container carrying a
+// signature — or ErrNotFound (no such container, or the caller is not on the
+// chain ACL).
 func (m *Memory) GetContainerByParent(_ context.Context, parentID string, caller Caller) (*Document, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -427,13 +486,30 @@ func (m *Memory) GetContainerByParent(_ context.Context, parentID string, caller
 	if parentID == "" || !m.allows(parentID, caller, "read") {
 		return nil, ErrNotFound
 	}
+	var child *Document
 	for _, d := range m.rows {
 		if d.Kind == "container" && d.ParentID == parentID && d.Status != "deleted" {
-			return clone(d), nil
+			if child == nil || d.ID > child.ID {
+				child = d
+			}
 		}
+	}
+	if child != nil {
+		return clone(child), nil
+	}
+
+	root, ok := m.rows[parentID]
+	if ok && root.Kind == "container" && root.ParentID == "" && root.Status != "deleted" && carriesSignature(root) {
+		return clone(root), nil
 	}
 
 	return nil, ErrNotFound
+}
+
+// carriesSignature mirrors the data layer's test for a signed row: signed here,
+// or nothing recorded that says it has no signature.
+func carriesSignature(d *Document) bool {
+	return d.HasSignatures == nil || *d.HasSignatures || d.SignedAt != nil
 }
 
 // GetLatestSignedPdfByChain returns the chain's current live signed PDF the caller
@@ -470,10 +546,7 @@ func (m *Memory) List(_ context.Context, caller Caller, limit int, after string)
 
 	var out []*Document
 	for _, d := range m.rows {
-		if d.Status == "deleted" || !m.allows(chainRootID(d), caller, "read") {
-			continue
-		}
-		if !tenantMatches(d, caller) {
+		if d.Status == "deleted" || !m.allows(chainRootID(d), judgedFor(d, caller), "read") {
 			continue
 		}
 		if after != "" && d.ID >= after {
@@ -650,9 +723,9 @@ func (m *Memory) GetChain(_ context.Context, caller Caller, id string) (*Chain, 
 // this double cannot tell one caller a chain is signed and another that it is
 // not — the disagreement that made a completed signing render as a draft.
 //
-// The explicit "no signatures yet" marker a freshly bundled container carries is
-// not modelled by this double (the row type has no such field), so the kind
-// proxy stands in for it here.
+// These two listing facts do not read the "no signatures yet" marker a freshly
+// bundled container carries (HasSignatures); the kind proxy stands in for it
+// here. The head lookup does read it (carriesSignature).
 func chainHasSignatures(d *Document) bool {
 	return d.Kind != "source" || d.SignedAt != nil
 }
@@ -849,6 +922,62 @@ func (m *Memory) SetResultFreeze(_ context.Context, id string, frozen bool) erro
 	return nil
 }
 
+// chainRoot is the root row of the chain that id belongs to. The caller holds
+// the lock.
+func (m *Memory) chainRoot(id string) (*Document, bool) {
+	d, ok := m.rows[id]
+	if !ok {
+		return nil, false
+	}
+	root, ok := m.rows[chainRootID(d)]
+
+	return root, ok
+}
+
+// HoldForSigning takes a chain for one signing (mirrors
+// document.hold_for_signing).
+func (m *Memory) HoldForSigning(_ context.Context, id, holder string, freeze bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	root, ok := m.chainRoot(id)
+	if !ok {
+		return ErrNotFound
+	}
+	current, held := m.held[root.ID]
+	if (held && current.holder != holder) || (!held && root.ResultFrozen) {
+		return &HeldError{Holder: current.holder, HeldAt: current.at}
+	}
+	m.held[root.ID] = memoryHold{holder: holder, at: time.Now().UTC()}
+	root.ResultFrozen = root.ResultFrozen || freeze
+	root.UpdatedAt = time.Now()
+
+	return nil
+}
+
+// ReleaseFromSigning ends a hold (mirrors document.release_from_signing).
+func (m *Memory) ReleaseFromSigning(_ context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	root, ok := m.chainRoot(id)
+	if !ok {
+		return false, ErrNotFound
+	}
+	current, held := m.held[root.ID]
+	if (held && current.holder != holder) || (!held && root.ResultFrozen && !unnamed) {
+		return false, nil
+	}
+	if !heldAt.IsZero() && (!held || !current.at.Equal(heldAt)) {
+		return false, nil
+	}
+	delete(m.held, root.ID)
+	root.ResultFrozen = false
+	root.UpdatedAt = time.Now()
+
+	return true, nil
+}
+
 // ChainRetention reports the latest retention instant across the chain's rows that
 // still hold storage (mirrors document.chain_retention). Rows already purged are
 // ignored: a purged row's retention is in the past and says nothing about what is
@@ -911,7 +1040,10 @@ func (m *Memory) RemoveAccess(_ context.Context, docID string, caller Caller) ([
 		return nil, ErrNotFound
 	}
 	root := chainRootID(d)
-	if !m.allows(root, caller, "read") || !tenantMatches(d, caller) {
+	// The same adjusted caller decides below which entries are dropped, so a
+	// product right that does not count here is not released either.
+	caller = judgedFor(d, caller)
+	if !m.allows(root, caller, "read") {
 		return nil, ErrNotFound
 	}
 

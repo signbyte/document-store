@@ -34,7 +34,31 @@ var (
 	// "received" sources may be absorbed, and only an unsigned "received"
 	// container may be rebundled.
 	ErrNotBundleable = errors.New("document: not bundleable")
+	// ErrNotCosigner is returned when a signed file would be stored or replaced
+	// by a caller who does not hold the right to sign on the chain.
+	ErrNotCosigner = errors.New("document: the caller may not sign this document")
+	// ErrInAnotherSigning is returned when a hold is asked on a chain that
+	// another signing holds, or whose result is frozen with nobody named.
+	ErrInAnotherSigning = errors.New("document: out in another signing")
+	// ErrOutForSigning is returned when a bundle edit would change or absorb a
+	// document that a signing holds.
+	ErrOutForSigning = errors.New("document: out for signing")
 )
+
+// HeldError is the refusal of a hold: ErrInAnotherSigning with what the store
+// knows of the hold in the way. Holder is empty and HeldAt zero when the chain is
+// frozen with nobody named. The message names neither, so that logging the error
+// does not tell who holds a document.
+type HeldError struct {
+	Holder string
+	HeldAt time.Time
+}
+
+// Error is ErrInAnotherSigning's message.
+func (e *HeldError) Error() string { return ErrInAnotherSigning.Error() }
+
+// Unwrap makes the refusal match ErrInAnotherSigning.
+func (e *HeldError) Unwrap() error { return ErrInAnotherSigning }
 
 // ManifestFile is one data object inside a stored ASiC-E container — its
 // in-container name, media type, and size. Captured once (from go-asice Inspect)
@@ -96,6 +120,11 @@ type Document struct {
 	// arrived already signed. Together with a set ParentID it answers "was this
 	// chain signed here" for the dashboard classification.
 	SignedAt *time.Time `json:"signed_at,omitempty"`
+	// HasSignatures is what was recorded when the row was made: false for a
+	// bundle built here, which carries no signature; nil where nothing was
+	// recorded (an upload, a returned signed file). A signature applied to the
+	// row later is told by SignedAt, not by this.
+	HasSignatures *bool `json:"has_signatures,omitempty"`
 	// ResultFrozen is the CHAIN's download freeze (a root-row flag the reads
 	// project onto every row): while a signing workflow over the chain is in
 	// progress, byte reads of its non-source rows refuse — the signed result
@@ -165,10 +194,14 @@ type HistoryChain struct {
 // InsertInput is the metadata for one new row. Kind defaults to "source", Status
 // to "received", PreservationClass to "none" when empty.
 type InsertInput struct {
-	Owner             string
-	TenantID          string
-	Kind              string
-	ParentID          string
+	Owner    string
+	TenantID string
+	Kind     string
+	ParentID string
+	// CallerSerial is the identity code of the person storing a row that has a
+	// parent. Such a row is a signed file of a chain, and its Owner, or this
+	// code, has to hold the right to sign there.
+	CallerSerial      string
 	Filename          string
 	StorageRef        string
 	ContentHash       string
@@ -210,10 +243,11 @@ type Caller struct {
 	// Product is the product-under-organisation principal a service call acts
 	// as, derived from the credential it authenticated with — never from
 	// anything in the request. Empty for a person's call. Tenant is the
-	// organisation that principal is acting for, and a product-owned row must
-	// carry the same one: the organisation is inside the principal already, so
-	// this is the check that still holds if a principal is ever written
-	// differently.
+	// organisation that principal is acting for. The product's right counts only
+	// on a row that carries the same one; on any other row the caller is judged
+	// by what it holds in its own name or by identity code. The organisation is
+	// inside the principal already, so this is the check that still holds if a
+	// principal is ever written differently.
 	Product string
 	Tenant  string
 }
@@ -240,6 +274,9 @@ type GrantInput struct {
 // (optimistic CAS); ContentHash/Size/StorageRef/EncryptionKeyRef describe the
 // new blob the caller already stored.
 type ReplaceInput struct {
+	// Caller is who replaces the signed file; it has to hold the right to sign
+	// on the chain.
+	Caller           Caller
 	ID               string
 	ExpectedHash     string
 	StorageRef       string
@@ -330,10 +367,14 @@ type Store interface {
 	// ACL (DB-enforced no-IDOR). It returns ErrNotFound when the row is absent or
 	// the caller is not on the ACL (deliberately indistinguishable).
 	Get(ctx context.Context, id string, caller Caller) (*Document, error)
-	// GetContainerByParent returns the single container of a chain root (its
-	// parent), authorized by the same chain ACL as Get. Used to re-resolve the
-	// existing container when a concurrent first co-sign lost the create race.
-	// ErrNotFound when no container exists yet or the caller is not on the ACL.
+	// GetContainerByParent returns the container that is a chain's head: the
+	// root's child container, or the root itself when it is a container that
+	// carries a signature (a bundle signed in place, a co-signed or uploaded
+	// container — these have no child). Authorized by the same chain ACL as Get.
+	// Used to resolve the chain's signed head, and to re-resolve the existing
+	// container when a concurrent first co-sign lost the create race.
+	// ErrNotFound when there is no such container (an unsigned bundle included)
+	// or the caller is not on the ACL.
 	GetContainerByParent(ctx context.Context, parentID string, caller Caller) (*Document, error)
 	// GetLatestSignedPdfByChain returns the current live signed PDF of a chain —
 	// a signed child of the root, or the root itself when the uploaded document
@@ -365,6 +406,20 @@ type Store interface {
 	// the chain root from any of its rows). The caller's authority is the
 	// service boundary's job (the grant scope) — the store just records it.
 	SetResultFreeze(ctx context.Context, id string, frozen bool) error
+	// HoldForSigning takes a document's chain for one signing, resolved from any
+	// of its rows; freeze also locks the signed result, freeze = false leaves the
+	// flag as it is. The same holder again succeeds and renews the instant of
+	// the hold. A *HeldError (ErrInAnotherSigning) when another holds the chain,
+	// or the result is frozen and nobody is named; it alone carries the holder,
+	// which no read returns.
+	HoldForSigning(ctx context.Context, id, holder string, freeze bool) error
+	// ReleaseFromSigning ends a hold: a chain held by this holder, or by nobody
+	// and not frozen, is left unheld and not frozen (true). A chain frozen with
+	// nobody named is lifted only when unnamed is set. Otherwise, and for a
+	// chain held by another, nothing is touched (false, and no error).
+	// A heldAt that is not zero names one hold: a chain held since another instant is
+	// left as it is.
+	ReleaseFromSigning(ctx context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error)
 	// ChainRetention reports when the bytes of a chain stop being downloadable —
 	// the latest retention instant across the chain's rows that still hold
 	// storage, resolved to the chain root from any of its rows. Not owner-scoped

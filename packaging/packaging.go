@@ -7,7 +7,19 @@
 // reaches this package.
 package packaging
 
-import "github.com/gmb-lib/go-asice"
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/gmb-lib/go-asice"
+)
 
 // File is a named blob (re-exported so callers don't import asice directly).
 type File = asice.File
@@ -99,4 +111,191 @@ func CoSign(container, fileless []byte) ([]byte, error) {
 // not the container blob as a whole.
 func DataObjects(container []byte) ([]File, error) {
 	return asice.DataObjects(container)
+}
+
+// maxCompared bounds what a comparison unpacks of one container. The files are hashed
+// as they are unpacked and never held, so this bounds time, not memory.
+const maxCompared = 1 << 30
+
+// maxSignatureFile bounds one signature file, which is held to be read.
+const maxSignatureFile = 32 << 20
+
+// SameDocuments checks that next holds the documents current holds — the same
+// data objects, by name and SHA-256 — and every signature current holds, by its
+// signature value. Only the contents are compared: the order of the ZIP entries,
+// their compression, and whatever was added to a signature or stands beside it
+// under META-INF may differ.
+func SameDocuments(current, next []byte) error {
+	before, signed, err := contents(current)
+	if err != nil {
+		return fmt.Errorf("the stored container cannot be read: %w", err)
+	}
+	after, nowSigned, err := contents(next)
+	if err != nil {
+		return fmt.Errorf("the new file is not a readable container: %w", err)
+	}
+	if !slices.Equal(before, after) {
+		return errors.New("the new container does not hold the same data objects")
+	}
+	if nowSigned.files < signed.files {
+		return errors.New("the new container holds fewer signature files")
+	}
+	for value, n := range signed.values {
+		if nowSigned.values[value] < n {
+			return errors.New("a signature of the stored container is not in the new one")
+		}
+	}
+
+	return nil
+}
+
+// HoldsSignatures reports whether container already has every signature that
+// result, a signer's container without the data objects, carries: each is told by
+// its signature value, which no two signings share. A result with no readable
+// signature value is held by no container.
+func HoldsSignatures(container, result []byte) bool {
+	want := valuesOf(result)
+	if len(want) == 0 {
+		return false
+	}
+	have := valuesOf(container)
+	for v := range want {
+		if !have[v] {
+			return false
+		}
+	}
+
+	return true
+}
+
+// valuesOf is the values of the signatures in a container's signature files. What
+// cannot be read adds nothing.
+func valuesOf(container []byte) map[string]bool {
+	values := map[string]bool{}
+
+	zr, err := zip.NewReader(bytes.NewReader(container), int64(len(container)))
+	if err != nil {
+		return values
+	}
+	for _, f := range zr.File {
+		if !isSignatureFile(f.Name) {
+			continue
+		}
+		var held bytes.Buffer
+		if _, err := unpack(f, &held, maxSignatureFile); err != nil {
+			continue
+		}
+		for _, v := range signatureValues(held.Bytes()) {
+			if v != "" {
+				values[v] = true
+			}
+		}
+	}
+
+	return values
+}
+
+// signatures is what a container is signed with: its signature files, and how
+// often each signature value stands in them.
+type signatures struct {
+	files  int
+	values map[string]int
+}
+
+// isSignatureFile reports whether an entry is a signature file by the names the
+// ASiC-E form gives them: *signatures*.xml, or *signature*.p7s for CAdES. Signing
+// applications number them in ways of their own, such as edoc-signatures-S1.xml.
+func isSignatureFile(name string) bool {
+	base, inMeta := strings.CutPrefix(strings.ToLower(name), "meta-inf/")
+
+	return inMeta && (strings.Contains(base, "signatures") && strings.HasSuffix(base, ".xml") ||
+		strings.Contains(base, "signature") && strings.HasSuffix(base, ".p7s"))
+}
+
+// contents lists a container's data objects as name and digest, sorted, and its
+// signatures.
+func contents(container []byte) (objects []string, signed signatures, err error) {
+	signed.values = map[string]int{}
+
+	zr, err := zip.NewReader(bytes.NewReader(container), int64(len(container)))
+	if err != nil {
+		return nil, signed, err
+	}
+
+	left := int64(maxCompared)
+	for _, f := range zr.File {
+		signature := isSignatureFile(f.Name)
+		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") ||
+			strings.HasPrefix(f.Name, "META-INF/") && !signature {
+			continue
+		}
+
+		sum := sha256.New()
+		var held bytes.Buffer
+		to, most := io.Writer(sum), left
+		if signature {
+			to, most = &held, min(left, maxSignatureFile)
+		}
+		n, err := unpack(f, to, most)
+		if err != nil {
+			return nil, signed, fmt.Errorf("%q: %w", f.Name, err)
+		}
+		left -= n
+
+		if signature {
+			signed.files++
+			for _, v := range signatureValues(held.Bytes()) {
+				signed.values[v]++
+			}
+
+			continue
+		}
+		objects = append(objects, fmt.Sprintf("%q %x", f.Name, sum.Sum(nil)))
+	}
+	if len(objects) == 0 {
+		return nil, signed, errors.New("it holds no files")
+	}
+	slices.Sort(objects)
+
+	return objects, signed, nil
+}
+
+// unpack writes an entry's content to w and refuses one longer than most.
+func unpack(f *zip.File, w io.Writer, most int64) (int64, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rc.Close() }()
+
+	n, err := io.Copy(w, io.LimitReader(rc, most+1))
+	if err == nil && n > most {
+		err = errors.New("too large to compare")
+	}
+
+	return n, err
+}
+
+// signatureValues reads the value of every signature in a XAdES file. A timestamp
+// or revocation data added to a signature leaves its value as it is. A file that is
+// not readable XML gives the values up to that point; it still counts as a file.
+func signatureValues(file []byte) []string {
+	var values []string
+
+	dec := xml.NewDecoder(bytes.NewReader(file))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return values
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok || start.Name.Local != "SignatureValue" {
+			continue
+		}
+		var v string
+		if err := dec.DecodeElement(&v, &start); err != nil {
+			return values
+		}
+		values = append(values, strings.Join(strings.Fields(v), ""))
+	}
 }

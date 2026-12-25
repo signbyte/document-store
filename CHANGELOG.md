@@ -3,6 +3,72 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.4.1
+
+### Added
+
+- **A document is out in one signing at a time.** `POST /api/v1/documents/{id}/signing-hold`
+  (`{"holder": "<id>", "freeze": true}`) takes a document for one signing and locks its signed result when `freeze` is
+  true; when another signing holds it, or its result is frozen with nobody named, the answer is
+  `409 err:document:inAnotherSigning`, with the members `holder` and `heldAt` when a holder is named.
+  `POST /api/v1/documents/{id}/signing-release` (`{"holder": "<id>"}`, optionally `"unnamed": true` and `"heldAt"`,
+  the instant a refused hold named, to end that one hold) lets it go. It
+  answers `{"released": false}`, changing nothing, when another signing holds it, or when the result is frozen with
+  nobody named and `unnamed` is not set. Both take the `grant` level and a holder of 1 to 64 characters. No other
+  answer and no log line names the holder. Run this release together with the platform database release v0.36.0.
+- **`POST /api/v1/documents/{id}/result-freeze` stays as it was,** for a workflow service that does not take the hold.
+  A body without `frozen` is now answered `422`; before, the request failed inside the service.
+- **A document that is out for signing cannot be changed.** `POST /api/v1/documents/bundle` and
+  `/{id}/rebundle` answer `409 err:document:outForSigning` when the bundle, or a source they would absorb, is held by
+  a signing; before, the document that had been sent was changed or deleted. Needs the platform database release
+  v0.36.0.
+- **`expectedHash` on the routes that replace a signed document** (`POST /api/v1/documents/{id}/archived`,
+  `/signed` and `/complete`, an optional form field): the content hash of the document as the caller read it. When the
+  document has another one by the time it would be replaced, the answer is `409 err:document:headMoved` and nothing is
+  stored. Without the field the routes answer as before.
+
+### Changed
+
+- **Storing a signature, or replacing a signed file, takes the right to sign** (`cosign`) on the document, not only the
+  right to read it: `complete`, `add-signature`, `signed` and `archived` answer `403 err:document:forbidden` without it,
+  store nothing and record an `authz.denied` security event. A product holds its own documents to read and release them,
+  so it cannot store a signed file on one; before, the file was stored and the answer was `404`. The rule is enforced in
+  the database procedures too: run this release together with the platform database release that has it.
+- **A file that a signing service stores back has a size limit of its own**, `MAX_RESULT_BYTES` (64 MiB unless set; not
+  smaller than `MAX_FILE_BYTES`, or the service refuses to start), on `complete`, `add-signature`, `signed` and
+  `archived`. Until now the upload limit applied, so a large upload could be taken and its signed form refused. A
+  deployment that has raised `MAX_FILE_BYTES` above 64 MiB has to set it.
+- **go-gdpr-audit v1.5.0.** A record of access to personal data is no longer given up while the access audit is away: it
+  is sent again after a wait that grows to 5 minutes, without a maximum. One that the access audit refuses as invalid is
+  set aside and logged once.
+- **go-platform-kit v1.18.0.** In a logged address the values of `state`, `code`, `nonce`, `ticket`, tokens and other
+  sign-in parameters read `[REDACTED]`; their names stay.
+  A request's trace no longer carries the caller's address; the request log keeps it (`source.ip`).
+- **A signed document is only replaced by the same document.** Before the old bytes go, a container has to hold the
+  same data objects (name and SHA-256) and every signature that was there (by its signature value), and a PDF has to be a
+  PDF, no shorter than the one it replaces, with every byte that an earlier signature covers unchanged; otherwise `422 err:document:notTheSameDocument`, a `document.integrity_failure` security event, and the
+  stored document stays. It applies to co-signing, adding a signature and storing an archive timestamp. Because the
+  stored bytes are now read for the comparison, storing an archive timestamp on a document whose bytes were already
+  removed answers `410 err:document:gone`.
+
+### Fixed
+
+- **A request that is being served when the service stops ends well.** The store was closed before the server, so those
+  requests failed at every deployment.
+- **A finished container sent again to `complete` is answered as stored** and nothing is written. Before, the same
+  signature was merged into the container a second time.
+- **A signed PDF that is sent again is answered as stored** (`201`, the chain's signed document) and nothing is written: a
+  caller whose first answer was lost learns that the signature is in. It stays so after something was added to the
+  document, such as an archive timestamp.
+- **A chain whose first document is a signed container now has that container as its head**
+  (`GET /api/v1/documents/{id}/head`): a bundle signed in place and an uploaded container were answered as not signed.
+  The rule lives in the database procedures, so it needs the platform database release v0.36.0; this release brings
+  only the development in-memory store in line with it.
+- **A client that is listed as a product now reads, lists and deletes what it uploaded in its own name.** A client in
+  `DOCUMENT_PRODUCT_CLIENTS` whose token names an organisation could upload without `retention_class=durable` and was
+  then told the document does not exist. The rule lives in the database procedures, so the fix needs the platform
+  database release v0.36.0; this release brings only the development in-memory store in line with it.
+
 ## v0.4.0
 
 ### Changed

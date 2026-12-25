@@ -7,11 +7,14 @@
 package documents
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +29,10 @@ import (
 // ErrGone is returned when a document's bytes are no longer available (purged on
 // TTL/manual-delete) even though the metadata row may still exist.
 var ErrGone = errors.New("documents: bytes no longer available")
+
+// ErrNotTheSameDocument is returned when the bytes offered to replace a signed
+// document do not hold what it holds. Nothing is stored.
+var ErrNotTheSameDocument = errors.New("documents: the new file is not the same document")
 
 // Service owns document bytes + the canonical hash.
 type Service struct {
@@ -134,6 +141,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 		TenantID:          in.TenantID,
 		Kind:              in.Kind,
 		ParentID:          in.ParentID,
+		CallerSerial:      in.Serial,
 		Filename:          in.Filename,
 		StorageRef:        objKey,
 		ContentHash:       hash,
@@ -418,30 +426,96 @@ func (s *Service) Rebundle(ctx context.Context, owner, id string, entries []Bund
 	return doc, nil
 }
 
-// ReplaceContainer hard-replaces a container's bytes in place (keep-latest): it
+// ReplaceContainer hard-replaces a signed head's bytes in place (keep-latest): it
 // encrypts + stores the new bytes, atomically swaps the row to point at them
-// ONLY IF its content hash is unchanged (optimistic CAS — else
+// ONLY IF its content hash is still expectedHash (optimistic CAS — else
 // store.ErrChainAdvanced), then destroys the prior blob. The chain keeps exactly
-// one container. The new blob is rolled back if the swap fails. Returns the
-// updated row.
-func (s *Service) ReplaceContainer(ctx context.Context, containerID, expectedHash string, newBytes []byte) (*store.Document, error) {
-	return s.replaceContainer(ctx, containerID, expectedHash, newBytes, "")
+// one head. The new blob is rolled back if the swap fails. Returns the updated
+// row.
+//
+// head is the row being replaced and current its bytes, which must be the ones
+// expectedHash names. Nothing is stored unless newBytes is the same document as
+// current (ErrNotTheSameDocument; see sameDocument), and caller holds the right to
+// sign on the chain (store.ErrNotCosigner).
+func (s *Service) ReplaceContainer(ctx context.Context, caller store.Caller, head *store.Document, expectedHash string, current, newBytes []byte) (*store.Document, error) {
+	return s.replaceContainer(ctx, caller, head, expectedHash, current, newBytes, "")
 }
 
 // ReplaceContainerArchived is ReplaceContainer for the archive-timestamped form
 // of a signed head (B-LT → B-LTA): the same swap, and in the same database write
 // the row is upgraded to long-term preservation. The bytes and the fact commit
 // together — a refused fact leaves the document untouched, and a swapped
-// document is always recorded as archive-timestamped. Authority is the caller's:
-// whoever may read the head may have its archive timestamp added.
-func (s *Service) ReplaceContainerArchived(ctx context.Context, containerID, expectedHash string, archived []byte) (*store.Document, error) {
-	return s.replaceContainer(ctx, containerID, expectedHash, archived, "preservation")
+// document is always recorded as archive-timestamped. It replaces the signed file,
+// so it asks for the same right as a signature.
+func (s *Service) ReplaceContainerArchived(ctx context.Context, caller store.Caller, head *store.Document, expectedHash string, current, archived []byte) (*store.Document, error) {
+	return s.replaceContainer(ctx, caller, head, expectedHash, current, archived, "preservation")
 }
 
-// replaceContainer is the shared body: encrypt + store, CAS-swap the row (with
-// an optional preservation class recorded in the same write), destroy the prior
-// blob.
-func (s *Service) replaceContainer(ctx context.Context, containerID, expectedHash string, newBytes []byte, preservationClass string) (*store.Document, error) {
+// sameDocument says whether next may take the place of current. A signed PDF is
+// added to, never rewritten: its new form is still a PDF, is not shorter, and has
+// every byte that a signature in current covers. A container keeps the same data
+// objects and loses no signature.
+func sameDocument(kind string, current, next []byte) error {
+	if kind == "pdf" {
+		// At the very start, as the intake requires it: a container that holds a PDF
+		// has the same mark a little further on.
+		if !bytes.HasPrefix(next, []byte("%PDF-")) {
+			return fmt.Errorf("%w: it is not a PDF", ErrNotTheSameDocument)
+		}
+		if len(next) < len(current) {
+			return fmt.Errorf("%w: the PDF is shorter than the one it replaces", ErrNotTheSameDocument)
+		}
+		if !keepsSignedBytes(current, next) {
+			return fmt.Errorf("%w: bytes that a signature covers are not the same", ErrNotTheSameDocument)
+		}
+
+		return nil
+	}
+
+	if err := packaging.SameDocuments(current, next); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotTheSameDocument, err)
+	}
+
+	return nil
+}
+
+// byteRange is a PDF signature's statement of what it covers: two stretches of the
+// file, each as an offset and a length, with the signature itself between them.
+var byteRange = regexp.MustCompile(`/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]`)
+
+// keepsSignedBytes reports whether next has, at the same places, every byte that a
+// signature in current covers. A signature whose bytes changed is no longer valid.
+// Ranges that do not fit the file are passed over: they cover nothing in it.
+func keepsSignedBytes(current, next []byte) bool {
+	for _, m := range byteRange.FindAllSubmatch(current, -1) {
+		for _, stretch := range [][2][]byte{{m[1], m[2]}, {m[3], m[4]}} {
+			from, ferr := strconv.Atoi(string(stretch[0]))
+			length, lerr := strconv.Atoi(string(stretch[1]))
+			if ferr != nil || lerr != nil || from > len(current) || length > len(current)-from {
+				continue
+			}
+			if from+length > len(next) || !bytes.Equal(current[from:from+length], next[from:from+length]) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// replaceContainer is the shared body: check, encrypt + store, CAS-swap the row
+// (with an optional preservation class recorded in the same write), destroy the
+// prior blob.
+func (s *Service) replaceContainer(ctx context.Context, caller store.Caller, head *store.Document, expectedHash string, current, newBytes []byte, preservationClass string) (*store.Document, error) {
+	// The check below speaks about current, so current has to be what the swap
+	// replaces.
+	if CanonicalHash(current) != expectedHash {
+		return nil, store.ErrChainAdvanced
+	}
+	if err := sameDocument(head.Kind, current, newBytes); err != nil {
+		return nil, err
+	}
+
 	hash := CanonicalHash(newBytes)
 
 	plainKey, wrapped, err := s.kms.GenerateDataKey()
@@ -459,7 +533,8 @@ func (s *Service) replaceContainer(ctx context.Context, containerID, expectedHas
 	}
 
 	doc, old, err := s.store.ReplaceContainerBlob(ctx, store.ReplaceInput{
-		ID:                containerID,
+		Caller:            caller,
+		ID:                head.ID,
 		ExpectedHash:      expectedHash,
 		StorageRef:        objKey,
 		ContentHash:       hash,
@@ -483,9 +558,11 @@ func (s *Service) replaceContainer(ctx context.Context, containerID, expectedHas
 	return doc, nil
 }
 
-// GetContainerByParent returns a chain's single container (ACL-authorized), used
-// to re-resolve the existing container when a concurrent first co-sign lost the
-// create race. ErrNotFound when none exists yet or the caller is off the ACL.
+// GetContainerByParent returns the container that is a chain's head
+// (ACL-authorized): its child container, or a signed container that is itself the
+// chain root. Also used to re-resolve the existing container when a concurrent
+// first co-sign lost the create race. ErrNotFound when there is none or the
+// caller is off the ACL.
 func (s *Service) GetContainerByParent(ctx context.Context, parentID string, caller store.Caller) (*store.Document, error) {
 	return s.store.GetContainerByParent(ctx, parentID, caller)
 }
@@ -591,6 +668,19 @@ func (s *Service) ExtendRetention(ctx context.Context, id, owner string) error {
 // workflow and opens at its terminal transition.
 func (s *Service) SetResultFreeze(ctx context.Context, id string, frozen bool) error {
 	return s.store.SetResultFreeze(ctx, id, frozen)
+}
+
+// HoldForSigning takes a document's chain for one signing, so that a document is
+// out in one signing at a time; freeze also locks the signed result.
+func (s *Service) HoldForSigning(ctx context.Context, id, holder string, freeze bool) error {
+	return s.store.HoldForSigning(ctx, id, holder, freeze)
+}
+
+// ReleaseFromSigning ends a signing's hold on a chain and lifts the freeze. It
+// reports false, changing nothing, when another signing holds the chain, or the
+// chain is frozen with nobody named and unnamed is not set.
+func (s *Service) ReleaseFromSigning(ctx context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error) {
+	return s.store.ReleaseFromSigning(ctx, id, holder, unnamed, heldAt)
 }
 
 // ChainRetention reports when a chain's bytes stop being downloadable — the latest
