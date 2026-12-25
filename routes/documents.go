@@ -3,6 +3,7 @@ package routes
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -476,6 +477,9 @@ type resultFreezeRequest struct {
 	Frozen *bool `json:"frozen" validate:"required"`
 }
 
+// Validate implements azugo.Validator.
+func (r *resultFreezeRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
 // resultFreeze sets/clears the chain-level download freeze. The workflow
 // service — the same grant-scope authority that administers the chain ACL —
 // freezes the signed result at send and lifts it at the workflow's terminal
@@ -510,6 +514,137 @@ func (r *router) resultFreeze(ctx *azugo.Context) {
 	}
 
 	ctx.StatusCode(fasthttp.StatusNoContent)
+}
+
+// signingHoldRequest takes a chain for one signing.
+type signingHoldRequest struct {
+	Holder string `json:"holder" validate:"required,max=64"`
+	Freeze *bool  `json:"freeze" validate:"required"`
+}
+
+// Validate implements azugo.Validator.
+func (r *signingHoldRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
+// signingReleaseRequest ends a signing's hold.
+type signingReleaseRequest struct {
+	Holder  string `json:"holder" validate:"required,max=64"`
+	Unnamed bool   `json:"unnamed"`
+	// HeldAt names one hold: a chain held since another instant is left as it is.
+	HeldAt time.Time `json:"heldAt"`
+}
+
+// Validate implements azugo.Validator.
+func (r *signingReleaseRequest) Validate(ctx *azugo.Context) error { return ctx.Validate().Struct(r) }
+
+// signingHold takes a document's chain for one signing. The same authority as
+// the result freeze is the gate. A chain another signing holds is refused, and
+// the refusal names that holder and since when, so that the workflow service can
+// judge whether it still stands. No other answer names a holder.
+//
+// @operationId HoldForSigning
+// @title Take a document for a signing
+// @description Take a document's chain for one signing, so that it is out in one signing at a time. freeze also locks the signed result; freeze=false leaves the lock as it is. The same holder again succeeds. Bounded to the workflow service.
+// @param id path string true "Document ID (resolved to its chain root)"
+// @param SigningHoldRequest body signingHoldRequest true "The holder (1 to 64 characters) and whether to lock the signed result"
+// @success 200 {object} response.SigningHold "Held by this holder"
+// @failure 403 {empty} "Forbidden"
+// @failure 404 string string "Document not found"
+// @failure 409 string string "Out in another signing (err:document:inAnotherSigning), with members holder and heldAt (RFC 3339); both absent when the result is frozen and nobody is named"
+// @failure 422 string string "Invalid request"
+// @resource Documents
+// @route /api/v1/documents/{id}/signing-hold [post].
+func (r *router) signingHold(ctx *azugo.Context) {
+	if !r.requireScope(ctx, LevelGrant) {
+		return
+	}
+
+	var req signingHoldRequest
+	if err := ctx.Body.JSON(&req); err != nil { // auto-validates
+		ctx.Error(err)
+
+		return
+	}
+
+	if err := r.Documents().HoldForSigning(ctx, ctx.Params.String("id"), req.Holder, *req.Freeze); err != nil {
+		r.writeStoreErr(ctx, err)
+
+		var held *store.HeldError
+		if errors.As(err, &held) {
+			addHolder(ctx, held)
+		}
+
+		return
+	}
+
+	ctx.JSON(response.SigningHold{Held: true})
+}
+
+// addHolder adds, to the refusal already rendered, who holds the chain (holder)
+// and since when (heldAt); nothing when nobody is named. The platform's problem
+// body has no members of its own for them, and its log line carries neither.
+// Only the refusal of a hold calls this.
+func addHolder(ctx *azugo.Context, held *store.HeldError) {
+	if held.Holder == "" {
+		return
+	}
+
+	body := map[string]json.RawMessage{}
+	err := json.Unmarshal(ctx.Response().Body(), &body)
+	if err == nil {
+		body["holder"], err = json.Marshal(held.Holder)
+	}
+	if err == nil && !held.HeldAt.IsZero() {
+		body["heldAt"], err = json.Marshal(held.HeldAt)
+	}
+	var out []byte
+	if err == nil {
+		out, err = json.Marshal(body)
+	}
+	if err != nil {
+		// The refusal stands without the two members.
+		ctx.Log().Error("the holder could not be added to the refusal", zap.Error(err))
+
+		return
+	}
+
+	ctx.Raw(out)
+}
+
+// signingRelease ends a signing's hold on a document's chain and lifts the
+// freeze. A chain held by another signing, or frozen with nobody named when
+// unnamed is not set, is left as it is, which is a success with released=false.
+//
+// @operationId ReleaseFromSigning
+// @title Let a document go from a signing
+// @description End a signing's hold on a document's chain and unlock the signed result. A freeze with nobody named is lifted only with unnamed=true. released=false means nothing was changed: another signing holds the chain, or it is frozen with nobody named and unnamed was left out. Bounded to the workflow service.
+// @param id path string true "Document ID (resolved to its chain root)"
+// @param SigningReleaseRequest body signingReleaseRequest true "The holder (1 to 64 characters) and, optionally, unnamed"
+// @success 200 {object} response.SigningRelease "Whether the chain was released"
+// @failure 403 {empty} "Forbidden"
+// @failure 404 string string "Document not found"
+// @failure 422 string string "Invalid request"
+// @resource Documents
+// @route /api/v1/documents/{id}/signing-release [post].
+func (r *router) signingRelease(ctx *azugo.Context) {
+	if !r.requireScope(ctx, LevelGrant) {
+		return
+	}
+
+	var req signingReleaseRequest
+	if err := ctx.Body.JSON(&req); err != nil { // auto-validates
+		ctx.Error(err)
+
+		return
+	}
+
+	released, err := r.Documents().ReleaseFromSigning(ctx, ctx.Params.String("id"), req.Holder, req.Unnamed, req.HeldAt)
+	if err != nil {
+		r.writeStoreErr(ctx, err)
+
+		return
+	}
+
+	ctx.JSON(response.SigningRelease{Released: released})
 }
 
 // chainRetention reports how long the chain's bytes remain downloadable. The
@@ -974,6 +1109,7 @@ type bundleRequest struct {
 // @title Bundle documents
 // @description Package two or more of the caller's unsigned source documents into one unsigned ASiC-E container (the multi-document bundle), absorbing the loose sources.
 // @success 201 DocumentResponse response.Document "The bundle container row"
+// @failure 409 string string "A document is out for signing (err:document:outForSigning)"
 // @failure 422 string string "A document is not bundleable"
 // @resource Documents
 // @route /api/v1/documents/bundle [post].
@@ -1027,6 +1163,7 @@ type rebundleRequest struct {
 // @title Rebundle an unsigned bundle
 // @description Rebuild an unsigned multi-document bundle from the given entries (existing inner files by name, new sources by id) in final order.
 // @success 200 DocumentResponse response.Document "The updated bundle row"
+// @failure 409 string string "The bundle or a source is out for signing (err:document:outForSigning)"
 // @failure 422 string string "Not an unsigned bundle / entry not bundleable"
 // @resource Documents
 // @route /api/v1/documents/{id}/rebundle [post].

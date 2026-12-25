@@ -670,6 +670,19 @@ func (s *Service) SetResultFreeze(ctx context.Context, id string, frozen bool) e
 	return s.store.SetResultFreeze(ctx, id, frozen)
 }
 
+// HoldForSigning takes a document's chain for one signing, so that a document is
+// out in one signing at a time; freeze also locks the signed result.
+func (s *Service) HoldForSigning(ctx context.Context, id, holder string, freeze bool) error {
+	return s.store.HoldForSigning(ctx, id, holder, freeze)
+}
+
+// ReleaseFromSigning ends a signing's hold on a chain and lifts the freeze. It
+// reports false, changing nothing, when another signing holds the chain, or the
+// chain is frozen with nobody named and unnamed is not set.
+func (s *Service) ReleaseFromSigning(ctx context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error) {
+	return s.store.ReleaseFromSigning(ctx, id, holder, unnamed, heldAt)
+}
+
 // ChainRetention reports when a chain's bytes stop being downloadable — the latest
 // retention instant across the rows that still hold storage. It exists for the
 // service that administers the chain's sharing and keeps a record only as long as

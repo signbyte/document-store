@@ -273,6 +273,18 @@ type ChainRetention struct {
 	LiveRows       int       `json:"liveRows"`
 }
 
+// SigningHold answers a hold that was taken. It names nobody.
+type SigningHold struct {
+	Held bool `json:"held"`
+}
+
+// SigningRelease answers a release: false means nothing was changed, because
+// another signing holds the chain, or it is frozen with nobody named and the
+// request did not say unnamed.
+type SigningRelease struct {
+	Released bool `json:"released"`
+}
+
 // ChainHead is the current live head of a chain, resolved by chain root — the
 // signed artifact a co-signer must sign next (never a stale client-supplied id).
 // Id is empty when no signed head exists yet (the chain is still just its source,

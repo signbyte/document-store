@@ -37,7 +37,28 @@ var (
 	// ErrNotCosigner is returned when a signed file would be stored or replaced
 	// by a caller who does not hold the right to sign on the chain.
 	ErrNotCosigner = errors.New("document: the caller may not sign this document")
+	// ErrInAnotherSigning is returned when a hold is asked on a chain that
+	// another signing holds, or whose result is frozen with nobody named.
+	ErrInAnotherSigning = errors.New("document: out in another signing")
+	// ErrOutForSigning is returned when a bundle edit would change or absorb a
+	// document that a signing holds.
+	ErrOutForSigning = errors.New("document: out for signing")
 )
+
+// HeldError is the refusal of a hold: ErrInAnotherSigning with what the store
+// knows of the hold in the way. Holder is empty and HeldAt zero when the chain is
+// frozen with nobody named. The message names neither, so that logging the error
+// does not tell who holds a document.
+type HeldError struct {
+	Holder string
+	HeldAt time.Time
+}
+
+// Error is ErrInAnotherSigning's message.
+func (e *HeldError) Error() string { return ErrInAnotherSigning.Error() }
+
+// Unwrap makes the refusal match ErrInAnotherSigning.
+func (e *HeldError) Unwrap() error { return ErrInAnotherSigning }
 
 // ManifestFile is one data object inside a stored ASiC-E container — its
 // in-container name, media type, and size. Captured once (from go-asice Inspect)
@@ -385,6 +406,20 @@ type Store interface {
 	// the chain root from any of its rows). The caller's authority is the
 	// service boundary's job (the grant scope) — the store just records it.
 	SetResultFreeze(ctx context.Context, id string, frozen bool) error
+	// HoldForSigning takes a document's chain for one signing, resolved from any
+	// of its rows; freeze also locks the signed result, freeze = false leaves the
+	// flag as it is. The same holder again succeeds and renews the instant of
+	// the hold. A *HeldError (ErrInAnotherSigning) when another holds the chain,
+	// or the result is frozen and nobody is named; it alone carries the holder,
+	// which no read returns.
+	HoldForSigning(ctx context.Context, id, holder string, freeze bool) error
+	// ReleaseFromSigning ends a hold: a chain held by this holder, or by nobody
+	// and not frozen, is left unheld and not frozen (true). A chain frozen with
+	// nobody named is lifted only when unnamed is set. Otherwise, and for a
+	// chain held by another, nothing is touched (false, and no error).
+	// A heldAt that is not zero names one hold: a chain held since another instant is
+	// left as it is.
+	ReleaseFromSigning(ctx context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error)
 	// ChainRetention reports when the bytes of a chain stop being downloadable —
 	// the latest retention instant across the chain's rows that still hold
 	// storage, resolved to the chain root from any of its rows. Not owner-scoped

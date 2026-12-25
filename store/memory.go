@@ -18,6 +18,16 @@ type Memory struct {
 	mu   sync.Mutex
 	rows map[string]*Document
 	acl  []aclGrant
+	// held names, by chain root, the signing that holds the chain. It is kept
+	// beside the rows so that no read of a document can carry it.
+	held map[string]memoryHold
+}
+
+// memoryHold is one signing's hold on a chain: its holder and when it was last
+// taken.
+type memoryHold struct {
+	holder string
+	at     time.Time
 }
 
 // aclGrant mirrors one document.document_acl row: standing access to a chain
@@ -30,7 +40,9 @@ type aclGrant struct {
 }
 
 // NewMemory returns an empty in-memory store.
-func NewMemory() *Memory { return &Memory{rows: map[string]*Document{}} }
+func NewMemory() *Memory {
+	return &Memory{rows: map[string]*Document{}, held: map[string]memoryHold{}}
+}
 
 // chainRootID is a document's chain root: its parent (every co-signed container
 // keeps the original source as parent) or itself when it is the root.
@@ -267,6 +279,18 @@ func (m *Memory) absorbSource(id, owner string) (*Document, error) {
 	return d, nil
 }
 
+// anyOut reports whether a signing holds the chain of any of the documents,
+// which then cannot be changed. The caller holds the lock.
+func (m *Memory) anyOut(docs []*Document) bool {
+	for _, d := range docs {
+		if _, held := m.held[chainRootID(d)]; held {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Bundle inserts the unsigned container row and absorbs (hard-deletes) the
 // loose sources + their ACL entries, mirroring document.bundle_sources.
 func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef, error) {
@@ -288,6 +312,11 @@ func (m *Memory) Bundle(_ context.Context, in BundleInput) (string, []PurgedRef,
 			return "", nil, err
 		}
 		docs = append(docs, d)
+	}
+
+	// Judged after the ownership checks, as document.bundle_sources does.
+	if m.anyOut(docs) {
+		return "", nil, ErrOutForSigning
 	}
 
 	id := ulid.Make().String()
@@ -363,6 +392,9 @@ func (m *Memory) Rebundle(_ context.Context, in RebundleInput) (*Document, *Purg
 			return nil, nil, nil, err
 		}
 		docs = append(docs, src)
+	}
+	if m.anyOut(append([]*Document{d}, docs...)) {
+		return nil, nil, nil, ErrOutForSigning
 	}
 
 	old := &PurgedRef{ID: d.ID, StorageRef: d.StorageRef, EncryptionKeyRef: d.EncryptionKeyRef}
@@ -888,6 +920,62 @@ func (m *Memory) SetResultFreeze(_ context.Context, id string, frozen bool) erro
 	root.UpdatedAt = time.Now()
 
 	return nil
+}
+
+// chainRoot is the root row of the chain that id belongs to. The caller holds
+// the lock.
+func (m *Memory) chainRoot(id string) (*Document, bool) {
+	d, ok := m.rows[id]
+	if !ok {
+		return nil, false
+	}
+	root, ok := m.rows[chainRootID(d)]
+
+	return root, ok
+}
+
+// HoldForSigning takes a chain for one signing (mirrors
+// document.hold_for_signing).
+func (m *Memory) HoldForSigning(_ context.Context, id, holder string, freeze bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	root, ok := m.chainRoot(id)
+	if !ok {
+		return ErrNotFound
+	}
+	current, held := m.held[root.ID]
+	if (held && current.holder != holder) || (!held && root.ResultFrozen) {
+		return &HeldError{Holder: current.holder, HeldAt: current.at}
+	}
+	m.held[root.ID] = memoryHold{holder: holder, at: time.Now().UTC()}
+	root.ResultFrozen = root.ResultFrozen || freeze
+	root.UpdatedAt = time.Now()
+
+	return nil
+}
+
+// ReleaseFromSigning ends a hold (mirrors document.release_from_signing).
+func (m *Memory) ReleaseFromSigning(_ context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	root, ok := m.chainRoot(id)
+	if !ok {
+		return false, ErrNotFound
+	}
+	current, held := m.held[root.ID]
+	if (held && current.holder != holder) || (!held && root.ResultFrozen && !unnamed) {
+		return false, nil
+	}
+	if !heldAt.IsZero() && (!held || !current.at.Equal(heldAt)) {
+		return false, nil
+	}
+	delete(m.held, root.ID)
+	root.ResultFrozen = false
+	root.UpdatedAt = time.Now()
+
+	return true, nil
 }
 
 // ChainRetention reports the latest retention instant across the chain's rows that

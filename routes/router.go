@@ -60,6 +60,10 @@ func Init(a *documentstore.App) error {
 	// read + co-sign on a document's chain at envelope send (documents:grant).
 	v1.Post("/documents/{id}/acl", r.grantACL)
 	v1.Post("/documents/{id}/result-freeze", r.resultFreeze)
+	// One signing at a time: the workflow service takes the chain under its own
+	// id when a document goes out and lets go when that signing ends.
+	v1.Post("/documents/{id}/signing-hold", r.signingHold)
+	v1.Post("/documents/{id}/signing-release", r.signingRelease)
 	// How long the chain's bytes remain downloadable — read by the workflow
 	// service, which keeps its own record only as long as that download exists
 	// and cannot work the answer out for itself (retention moves on every
@@ -200,6 +204,16 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 			pkerrors.WithStatus(fasthttp.StatusConflict),
 			pkerrors.WithTitle("Document changed since signing began"),
 			pkerrors.WithDetail("the document changed since signing began; reload the latest and retry")))
+	case errors.Is(err, store.ErrInAnotherSigning):
+		ctx.Error(pkerrors.NewProblem("err:document:inAnotherSigning",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("Document is out in another signing"),
+			pkerrors.WithDetail("the document is already out in another signing")))
+	case errors.Is(err, store.ErrOutForSigning):
+		ctx.Error(pkerrors.NewProblem("err:document:outForSigning",
+			pkerrors.WithStatus(fasthttp.StatusConflict),
+			pkerrors.WithTitle("Document is out for signing"),
+			pkerrors.WithDetail("the document is out for signing and cannot be changed")))
 	case errors.Is(err, store.ErrNotCosigner):
 		r.Audit().Denied(ctx, callerID(ctx), ScopeGroup+":cosign")
 		ctx.Error(pkerrors.NewProblem("err:document:forbidden",

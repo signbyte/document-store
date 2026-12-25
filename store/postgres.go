@@ -65,9 +65,41 @@ func mapCode(proc, code, msg string) error {
 		return ErrNotBundleable
 	case strings.HasSuffix(code, ":not_cosigner"):
 		return ErrNotCosigner
+	case strings.HasSuffix(code, ":in_another_signing"):
+		return ErrInAnotherSigning
+	case strings.HasSuffix(code, ":out_for_signing"):
+		return ErrOutForSigning
 	default:
 		return fmt.Errorf("store: %s: %s: %s", proc, code, msg)
 	}
+}
+
+// refusal is the error for a procedure's result_error. The refusal of a hold
+// also carries, in data, who holds the chain and since when (both null when
+// nobody is named), which becomes a *HeldError.
+func refusal(proc string, env envelope) error {
+	err := mapCode(proc, env.Code, env.Message)
+	if !errors.Is(err, ErrInAnotherSigning) || len(env.Data) == 0 {
+		return err
+	}
+
+	var data struct {
+		Holder *string    `json:"holder"`
+		HeldAt *time.Time `json:"held_at"`
+	}
+	if jsonErr := json.Unmarshal(env.Data, &data); jsonErr != nil {
+		return fmt.Errorf("store: %s: decode refusal data: %w", proc, jsonErr)
+	}
+
+	held := &HeldError{}
+	if data.Holder != nil {
+		held.Holder = *data.Holder
+	}
+	if data.HeldAt != nil {
+		held.HeldAt = *data.HeldAt
+	}
+
+	return held
 }
 
 // call invokes a SECURITY DEFINER procedure with the uniform JSONB envelope and
@@ -90,7 +122,7 @@ func (p *Postgres) call(ctx context.Context, proc string, in any) (json.RawMessa
 		if errors.As(err, &pgErr) && pgErr.Code == "P0001" {
 			var env envelope
 			if json.Unmarshal([]byte(pgErr.Message), &env) == nil && env.Result == "error" {
-				return nil, mapCode(proc, env.Code, env.Message)
+				return nil, refusal(proc, env)
 			}
 		}
 
@@ -102,7 +134,7 @@ func (p *Postgres) call(ctx context.Context, proc string, in any) (json.RawMessa
 		return nil, fmt.Errorf("store: %s: decode result: %w", proc, err)
 	}
 	if env.Result != "success" {
-		return nil, mapCode(proc, env.Code, env.Message)
+		return nil, refusal(proc, env)
 	}
 
 	return env.Data, nil
@@ -473,6 +505,34 @@ func (p *Postgres) SetResultFreeze(ctx context.Context, id string, frozen bool) 
 	_, err := p.call(ctx, "document.set_result_freeze", map[string]any{"id": id, "frozen": frozen})
 
 	return err
+}
+
+// HoldForSigning takes a chain for one signing via document.hold_for_signing.
+func (p *Postgres) HoldForSigning(ctx context.Context, id, holder string, freeze bool) error {
+	_, err := p.call(ctx, "document.hold_for_signing", map[string]any{"id": id, "holder": holder, "freeze": freeze})
+
+	return err
+}
+
+// ReleaseFromSigning ends a hold via document.release_from_signing.
+func (p *Postgres) ReleaseFromSigning(ctx context.Context, id, holder string, unnamed bool, heldAt time.Time) (bool, error) {
+	in := map[string]any{"id": id, "holder": holder, "unnamed": unnamed}
+	if !heldAt.IsZero() {
+		in["held_at"] = heldAt.Format(time.RFC3339Nano)
+	}
+	data, err := p.call(ctx, "document.release_from_signing", in)
+	if err != nil {
+		return false, err
+	}
+
+	var out struct {
+		Released bool `json:"released"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return false, fmt.Errorf("store: document.release_from_signing: decode data: %w", err)
+	}
+
+	return out.Released, nil
 }
 
 // ChainRetention reads a chain's last downloadable instant via

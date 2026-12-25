@@ -7,6 +7,21 @@ runs the service or integrates against it.
 
 ### Added
 
+- **A document is out in one signing at a time.** `POST /api/v1/documents/{id}/signing-hold`
+  (`{"holder": "<id>", "freeze": true}`) takes a document for one signing and locks its signed result when `freeze` is
+  true; when another signing holds it, or its result is frozen with nobody named, the answer is
+  `409 err:document:inAnotherSigning`, with the members `holder` and `heldAt` when a holder is named.
+  `POST /api/v1/documents/{id}/signing-release` (`{"holder": "<id>"}`, optionally `"unnamed": true` and `"heldAt"`,
+  the instant a refused hold named, to end that one hold) lets it go. It
+  answers `{"released": false}`, changing nothing, when another signing holds it, or when the result is frozen with
+  nobody named and `unnamed` is not set. Both take the `grant` level and a holder of 1 to 64 characters. No other
+  answer and no log line names the holder. Run this release together with the platform database release v0.36.0.
+- **`POST /api/v1/documents/{id}/result-freeze` stays as it was,** for a workflow service that does not take the hold.
+  A body without `frozen` is now answered `422`; before, the request failed inside the service.
+- **A document that is out for signing cannot be changed.** `POST /api/v1/documents/bundle` and
+  `/{id}/rebundle` answer `409 err:document:outForSigning` when the bundle, or a source they would absorb, is held by
+  a signing; before, the document that had been sent was changed or deleted. Needs the platform database release
+  v0.36.0.
 - **`expectedHash` on the routes that replace a signed document** (`POST /api/v1/documents/{id}/archived`,
   `/signed` and `/complete`, an optional form field): the content hash of the document as the caller read it. When the
   document has another one by the time it would be replaced, the answer is `409 err:document:headMoved` and nothing is
