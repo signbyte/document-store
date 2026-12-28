@@ -3,6 +3,39 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.4.2
+
+### Fixed
+
+- **A database or file store that cannot be read is no longer answered as a damaged document.** Every route that reads a
+  document's bytes now answers `503 err:document:unavailable` with `Retry-After` (it was `500 err:document:internal`)
+  and logs the cause. The content route no longer records a `document.integrity_failure` security event for an outage.
+  A client that treats `503` as "try again" needs no change; an alert that counted `500` on these routes sees `503`.
+- **Damaged content raises `document.integrity_failure` on every route that reads it**, not on the content route alone:
+  the inner-file reads, completing and co-signing, adding a signature, storing a signed or archive-timestamped form,
+  bundling and rebundling. The answer is `500 err:document:internal`. Posting an archive timestamp to a damaged source
+  document answers that, where it answered `422 err:document:notSigned`.
+
+### Security
+
+- **A refused request is no longer written into the log.** A request the server refuses before it is routed (a space in
+  its target, a header without a colon, a bad `Content-Length` and the like) was logged with its raw bytes: query,
+  referrer, `Cookie` and `Authorization` included. That text now reads `[REDACTED]`.
+  **What to do:** logs already written still hold it. Look for `error when reading request headers` and `contents:`,
+  remove those lines or restrict who reads them, and treat tokens and cookies found there as exposed.
+
+### Changed
+
+- **go-platform-kit v1.20.0** (was v1.18.0).
+- **The query of a request is no longer in the request log:** the access line and `url.full` carry the path alone, there
+  is no `url.query`, and the referrer keeps its origin and path only. A dashboard or a search that reads a query from the
+  request log finds nothing. Requests are handled as before, and traces are unchanged.
+- **The start waits for secret files that are not there yet.** Every file named by a `<NAME>_FILE` variable has to exist
+  and hold something before the configuration is read, for 30 seconds at most; `SECRET_FILE_WAIT` changes it and `0`
+  turns it off. The variables waited for are named on standard error. A file that never comes is read as not set, as
+  before, only half a minute later, so a deployment that only looks whether the container runs learns of a missing
+  secret later. The `health` command never waits.
+
 ## v0.4.1
 
 ### Added

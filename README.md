@@ -281,6 +281,8 @@ Standard fleet env (`SERVER_URLS`, `SERVICE_NAME`, `ENVIRONMENT`, `LOG_*`, `METR
 
 Secrets follow the `_FILE` convention: a `<NAME>_FILE` (or mounted secret) is loaded as a default that an explicit env value still overrides.
 
+`SECRET_FILE_WAIT` (default `30s`, `0` turns it off) is how long the start waits for a file named by a `<NAME>_FILE` variable that is missing or empty.
+
 ---
 
 ## Audit and events
@@ -353,6 +355,7 @@ Apply the `document` schema migrations against PostgreSQL before running with a 
 - **Bytes never in a log, trace, metric, or error message.** Domain events and audit records carry a digest and metadata, never content; unmapped errors are logged server-side and returned as a fixed problem code.
 - **On-behalf access only.** Every content read is an authenticated, scope-checked, ACL-authorized call, audited as a personal-data access; access is bound by token subject, invited eIDAS serial, or the owning product-under-organisation, DB-enforced (no-IDOR — absence and no-access are indistinguishable, including for another organisation's identity reading a product-owned id).
 - **Least-privilege data plane.** The database role is `EXECUTE`-only on `SECURITY DEFINER` procedures and cannot read or write a table.
+- **Unavailable is not damaged.** A route that reads a document's bytes answers `503 err:document:unavailable` with `Retry-After` when the database or the object store cannot be read. Bytes that cannot be opened or verified are answered `500 err:document:internal` and recorded as `document.integrity_failure`.
 - **Fail closed on integrity.** Container assembly self-checks digest references (count + filename + SHA-256) before storing; a mismatch is rejected, not stored.
 - **Downloads can never run as a script.** A document can be any file type a user wants signed, so every raw-bytes download (`content`, `data-objects/{name}`) sets `Content-Disposition: attachment` + `X-Content-Type-Options: nosniff` and coerces browser-active content types (HTML/XHTML/SVG/XML) to `application/octet-stream` — the stored bytes are untouched, only the outbound header/type changes.
 - **Minimised by default.** Every object carries a 24-hour TTL and is destroyed by the sweep (bytes + data key) unless explicitly held; durable retention is an opt-in preservation class.

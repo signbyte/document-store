@@ -236,6 +236,21 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 		ctx.Error(pkerrors.NewProblem("err:document:gone",
 			pkerrors.WithTitle("Document no longer available"),
 			pkerrors.WithDetail("document bytes are no longer available (purged on TTL/delete)")))
+	case errors.Is(err, documents.ErrUnavailable):
+		// The database or the file store did not answer: an outage, not a fault
+		// of the document, so no security event.
+		ctx.Log().Error("document storage unavailable", zap.Error(err))
+		ctx.Error(retryError{
+			error: pkerrors.NewProblem("err:document:unavailable",
+				pkerrors.WithStatus(fasthttp.StatusServiceUnavailable),
+				pkerrors.WithTitle("Document service unavailable"),
+				pkerrors.WithPublicDetail("the document cannot be read right now; try again shortly")),
+		})
+	case errors.Is(err, documents.ErrIntegrity):
+		// Raised here so that every route that reads stored bytes raises it.
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "content decrypt/read failed")
+		ctx.Log().Error("stored content failed verification", zap.Error(err))
+		ctx.Error(pkerrors.NewProblem("err:document:internal"))
 	default:
 		// Unmapped failure: log the cause (kept off the wire — it may name
 		// internals) and return the fixed internal problem; the renderer records

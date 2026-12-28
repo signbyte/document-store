@@ -406,13 +406,7 @@ func (r *router) getContent(ctx *azugo.Context) {
 
 	doc, data, err := r.Documents().Content(ctx, ctx.Params.String("id"), r.reqCaller(ctx))
 	if err != nil {
-		switch {
-		case errors.Is(err, store.ErrNotFound), errors.Is(err, documents.ErrGone):
-			r.writeStoreErr(ctx, err)
-		default:
-			r.Audit().IntegrityFailure(ctx, caller, "content decrypt/read failed")
-			r.writeStoreErr(ctx, err)
-		}
+		r.writeStoreErr(ctx, err)
 
 		return
 	}
@@ -1719,7 +1713,8 @@ func (r *router) storeArchived(ctx *azugo.Context) {
 
 	// The stored bytes are read too: the new file is compared with them.
 	head, current, err := r.Documents().Content(ctx, id, r.reqCaller(ctx))
-	if head != nil && head.Kind == "source" {
+	// A damaged source is answered as damaged, so that its alarm is not lost.
+	if head != nil && head.Kind == "source" && !errors.Is(err, documents.ErrIntegrity) {
 		ctx.Error(pkerrors.NewProblem("err:document:notSigned",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithDetail("only a signed document can carry an archive timestamp")))
