@@ -34,6 +34,16 @@ var ErrGone = errors.New("documents: bytes no longer available")
 // document do not hold what it holds. Nothing is stored.
 var ErrNotTheSameDocument = errors.New("documents: the new file is not the same document")
 
+// ErrUnavailable is returned by Content when the database or the file store
+// cannot be read. It says nothing about the stored document, and a later read
+// may succeed.
+var ErrUnavailable = errors.New("documents: storage unavailable")
+
+// ErrIntegrity is returned by Content when the stored content cannot be opened
+// or verified: the key reference, the key or the stored bytes are not what was
+// written.
+var ErrIntegrity = errors.New("documents: stored content failed verification")
+
 // Service owns document bytes + the canonical hash.
 type Service struct {
 	store store.Store
@@ -623,10 +633,17 @@ func (s *Service) DeleteHistoryChain(ctx context.Context, owner, chainRootID str
 // Content returns the metadata row and the DECRYPTED bytes. ErrGone is returned
 // when the bytes were purged. (Audit of the decrypted-byte access is the routes'
 // job — this method emits nothing.)
+//
+// A failure is either ErrUnavailable (it could not be read) or ErrIntegrity (it
+// was read and is not what was stored); a document that is not there, or not the
+// caller's, stays store.ErrNotFound.
 func (s *Service) Content(ctx context.Context, id string, caller store.Caller) (*store.Document, []byte, error) {
 	doc, err := s.store.Get(ctx, id, caller)
-	if err != nil {
+	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil, err
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if doc.StorageRef == "" || doc.EncryptionKeyRef == "" {
 		return doc, nil, ErrGone
@@ -634,7 +651,7 @@ func (s *Service) Content(ctx context.Context, id string, caller store.Caller) (
 
 	sealed, found, err := s.blob.Get(ctx, doc.StorageRef)
 	if err != nil {
-		return doc, nil, err
+		return doc, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if !found {
 		return doc, nil, ErrGone
@@ -642,15 +659,18 @@ func (s *Service) Content(ctx context.Context, id string, caller store.Caller) (
 
 	wrapped, err := base64.StdEncoding.DecodeString(doc.EncryptionKeyRef)
 	if err != nil {
-		return doc, nil, fmt.Errorf("documents: decode key ref: %w", err)
+		return doc, nil, fmt.Errorf("%w: decode key ref: %w", ErrIntegrity, err)
 	}
+	// The keys are held in process, so a key that does not unwrap is a wrong or
+	// damaged one. A key service reached over the network would have to report
+	// being unreachable as ErrUnavailable here.
 	plainKey, err := s.kms.Unwrap(wrapped)
 	if err != nil {
-		return doc, nil, err
+		return doc, nil, fmt.Errorf("%w: %w", ErrIntegrity, err)
 	}
 	data, err := kms.Open(plainKey, sealed)
 	if err != nil {
-		return doc, nil, err
+		return doc, nil, fmt.Errorf("%w: %w", ErrIntegrity, err)
 	}
 
 	return doc, data, nil

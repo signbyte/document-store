@@ -137,21 +137,22 @@ func (r *router) acquireFileSlot(ctx *azugo.Context) (*fileSlot, bool) {
 
 // refuseFileWrite answers a byte request over a cap.
 func (r *router) refuseFileWrite(ctx *azugo.Context) {
-	ctx.Error(busyError{pkerrors.NewProblem("err:document:unavailable",
+	ctx.Error(retryError{error: pkerrors.NewProblem("err:document:unavailable",
 		pkerrors.WithStatus(fasthttp.StatusServiceUnavailable),
 		pkerrors.WithTitle("Document service busy"),
 		pkerrors.WithPublicDetail("too many files are being sent at once; try again shortly"))})
 }
 
-// busyError is the refusal of a byte request over a cap: a problem that also carries the
-// Retry-After header, which the renderer writes (it resets the response's headers, so a
-// header set before the error would be lost).
-type busyError struct{ error }
+// retryError is a refusal worth sending again, as of a byte request over a cap or of a read
+// while storage is unavailable: a problem that also carries the Retry-After header,
+// which the renderer writes (it resets the response's headers, so a header set before the
+// error would be lost).
+type retryError struct{ error }
 
-func (e busyError) Unwrap() error { return e.error }
+func (e retryError) Unwrap() error { return e.error }
 
 // ErrorHeaders implements azugo.ErrorHeaders.
-func (busyError) ErrorHeaders() iter.Seq2[string, string] {
+func (retryError) ErrorHeaders() iter.Seq2[string, string] {
 	return func(yield func(string, string) bool) {
 		yield(fasthttp.HeaderRetryAfter, strconv.Itoa(fileBusyRetryAfter))
 	}

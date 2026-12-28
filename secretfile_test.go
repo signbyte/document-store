@@ -10,6 +10,8 @@ import (
 // empty address would silently select the in-memory store in production.
 func TestAMissingDatabaseAddressFileStopsTheStart(t *testing.T) {
 	t.Setenv("DOCUMENT_STORE_DSN_FILE", filepath.Join(t.TempDir(), "absent"))
+	// The file never comes: nothing to wait for.
+	t.Setenv("SECRET_FILE_WAIT", "0")
 
 	err := bound(t).Validate(nil)
 	if err == nil || !strings.Contains(err.Error(), "DOCUMENT_STORE_DSN_FILE") {
