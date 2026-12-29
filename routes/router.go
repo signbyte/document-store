@@ -14,6 +14,7 @@ import (
 
 	documentstore "github.com/signbyte/document-store"
 	"github.com/signbyte/document-store/documents"
+	"github.com/signbyte/document-store/packaging"
 	"github.com/signbyte/document-store/store"
 )
 
@@ -227,6 +228,18 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithTitle("The new file is not the same document"),
 			pkerrors.WithDetail(err.Error()+"; nothing was stored and the document is unchanged")))
+	case errors.Is(err, packaging.ErrDuplicateNames):
+		// Below ErrNotTheSameDocument, which may carry this cause and raises its
+		// own event.
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "container refused: "+err.Error())
+		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithDetail(err.Error())))
+	case errors.Is(err, packaging.ErrBadDocumentName):
+		ctx.Error(pkerrors.NewProblem("err:document:notBundleable",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithTitle("Document not bundleable"),
+			pkerrors.WithDetail("a file of this name cannot stand in a container; rename it")))
 	case errors.Is(err, store.ErrNotBundleable):
 		ctx.Error(pkerrors.NewProblem("err:document:notBundleable",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),

@@ -104,7 +104,14 @@ type IngestInput struct {
 // upload and sets Kind/Status accordingly; internal callers set their Kind
 // explicitly. Container detection stays here (every stored container needs its
 // inner-file manifest captured, whatever the caller).
+//
+// A container in which one name stands twice is refused
+// (packaging.ErrDuplicateNames), and nothing is stored.
 func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, error) {
+	if err := packaging.CheckUpload(in.Data); err != nil {
+		return nil, err
+	}
+
 	mime := in.Mime
 	if mime == "" {
 		mime = "application/octet-stream"

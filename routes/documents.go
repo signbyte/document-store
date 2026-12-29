@@ -116,6 +116,13 @@ func (r *router) ingest(ctx *azugo.Context) {
 		docgate.WithMaxBytes(r.Config().MaxFileBytes))
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
+		// The gate's own look into a container may refuse repeated names too; the
+		// security event is owed whichever of the two sees them first.
+		if derr := packaging.CheckUpload(data); derr != nil {
+			r.refuseRepeatedNames(ctx, derr)
+
+			return
+		}
 		r.writeGateErr(ctx, err)
 
 		return
@@ -165,6 +172,11 @@ func (r *router) ingest(ctx *azugo.Context) {
 	doc, err := r.Documents().Ingest(ctx, in)
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
+		if errors.Is(err, packaging.ErrDuplicateNames) {
+			r.refuseRepeatedNames(ctx, err)
+
+			return
+		}
 		r.writeStoreErr(ctx, err)
 
 		return
@@ -258,6 +270,13 @@ func (r *router) resolveRetention(ctx *azugo.Context, rclass string) (ownerKind,
 	}
 
 	return store.PrincipalProduct, principal, tenantID, until, true
+}
+
+// refuseRepeatedNames refuses an uploaded container in which one name stands
+// twice: a security event, and the answer of an upload the gate refuses.
+func (r *router) refuseRepeatedNames(ctx *azugo.Context, err error) {
+	r.Audit().IntegrityFailure(ctx, callerID(ctx), "upload refused: "+err.Error())
+	r.writeGateErr(ctx, err)
 }
 
 // writeGateErr maps a document-gate rejection onto the error contract with the
@@ -1068,6 +1087,7 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 
 	objs, err := packaging.DataObjects(data)
 	if err != nil {
+		r.alarmRepeatedNames(ctx, err)
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithDetail("could not read the container data objects: "+err.Error())))
@@ -1084,6 +1104,14 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 		})
 	}
 	ctx.JSON(&out)
+}
+
+// alarmRepeatedNames raises a security event when a stored container could not
+// be read because one name stands twice in it.
+func (r *router) alarmRepeatedNames(ctx *azugo.Context, err error) {
+	if errors.Is(err, packaging.ErrDuplicateNames) {
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+err.Error())
+	}
 }
 
 // bundleRequest is the multi-document bundle input: the loose source documents
@@ -1261,6 +1289,7 @@ func (r *router) extractObject(ctx *azugo.Context) {
 
 	objs, err := packaging.DataObjects(data)
 	if err != nil {
+		r.alarmRepeatedNames(ctx, err)
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithDetail("could not read the container data objects: "+err.Error())))

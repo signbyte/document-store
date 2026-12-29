@@ -3,6 +3,35 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.4.3
+
+### Security
+
+- **A container that holds two files of one name is refused.** A ZIP may hold `contract.pdf` twice: one of the two was
+  compared with the signature, and the other could be handed out by that name. `contract.pdf`, `./contract.pdf` and
+  `.\contract.pdf` are one name; letter case is kept. An ordinary ZIP that is no container is stored as before.
+  - An upload of such a container answers `422 err:document:malformedUpload` and nothing is stored.
+  - Assembling from two uploaded documents of one name answers `422 err:document:packagingFailed`.
+  - A new form of a stored document that holds one name twice answers `422 err:document:notTheSameDocument`.
+  - Each of these records a `document.integrity_failure` security event.
+- **Such a container stored earlier:** no inner file is handed out, nor listed with its hash, and it cannot be
+  completed, co-signed or rebundled (`422 err:document:packagingFailed`, with the same security event). Its record still
+  names its files, and the whole file can still be downloaded.
+  **What to do:** nothing before the upgrade. When one of these events names a stored document, do not rely on any
+  reading of its inner files made before: get the document signed again from the original files.
+- **How far this reaches:** the check covers repeated names. go-asice v1.7.0 also refuses other archives that two
+  programs could read differently; this release is built with v1.6.6, and a release that takes v1.7.0 follows. Until
+  then, rely on the validation of a container that comes from outside, not on its being shown here as signed.
+
+### Fixed
+
+- **A source file called `mimetype`, or one whose name cannot stand in a container, is refused when it is bundled** with
+  `422 err:document:notBundleable`; it was `500 err:document:internal`.
+- **An OpenDocument file (`.odt`, `.ods`, `.odp`) is stored as the ordinary file it is.** It was recorded as a signed
+  container (`kind` `container`, `status` `signed`) with its inner parts listed as files, because it carries a manifest
+  as a container does, and a signature would have gone inside it. The type the file names of itself decides now.
+  **What to do:** such a file uploaded before keeps its old record; upload it again to sign it.
+
 ## v0.4.2
 
 ### Fixed
