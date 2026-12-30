@@ -5,6 +5,31 @@ runs the service or integrates against it.
 
 ## v0.4.3
 
+### Which files of a container its signatures cover
+
+- **An uploaded container says which of its files not every signature covers.** `innerFiles[].notSignedByAll` in every
+  answer that lists inner files, and `dataObjects[].notSignedByAll` on `GET /api/v1/documents/{id}/data-objects`; left
+  out when false. Without a signature in the container nothing is marked. **What to do:** show the mark, and ask the
+  person before they sign such a file.
+- **A container uploaded before this release has no marks in what is kept** (`data-objects` works them out from the
+  file each time), so one with a file that not every signature covers is refused at signing and has to be uploaded
+  again. **What to do:** before the deployment, look whether such a signing waits.
+- **A container signed only in the CAdES form (`.p7s`) is kept as an ordinary file** (`hasSignatures: false`), with or
+  without a `manifest.xml`: a signature made here covers it whole and leaves the signatures inside it as they are.
+- **A container that holds both XAdES and CAdES signatures is refused:** the upload answers
+  `422 err:document:malformedUpload`, `data-objects` of one stored earlier `422 err:document:changedAfterSigning`,
+  and both record a `document.integrity_failure` security event.
+- **What counts as a signature file is what the European validator takes for one:** under `META-INF/` at any depth,
+  `signature` in the name, no `Manifest`, ending `.xml` or `.p7s`; the case of the letters counts.
+- **A container that was changed after it was signed is refused.** A file that a signature names and that no longer
+  fits it, or is not there: the upload answers `422 err:document:malformedUpload` and nothing is stored;
+  `data-objects` of such a container stored earlier answers `422 err:document:changedAfterSigning`. Both record a
+  `document.integrity_failure` security event. A container that holds signatures and none of the files they name is
+  refused the same way.
+- **An uploaded container without a signature is no longer shown as signed** (`hasSignatures: false`). It stays
+  unchangeable, and takes its first signature as before; `/head` gives no signed head until then.
+- **What to do:** upgrade the database first, so that `document.insert` takes `has_signatures`.
+
 ### Security
 
 - **A container that holds two files of one name is refused.** A ZIP may hold `contract.pdf` twice: one of the two was
@@ -19,9 +44,8 @@ runs the service or integrates against it.
   names its files, and the whole file can still be downloaded.
   **What to do:** nothing before the upgrade. When one of these events names a stored document, do not rely on any
   reading of its inner files made before: get the document signed again from the original files.
-- **How far this reaches:** the check covers repeated names. go-asice v1.7.0 also refuses other archives that two
-  programs could read differently; this release is built with v1.6.6, and a release that takes v1.7.0 follows. Until
-  then, rely on the validation of a container that comes from outside, not on its being shown here as signed.
+- **Other archives that two programs could read differently** are refused as far as go-asice v1.7.0 refuses them, with
+  the same security event; this release is built with it.
 
 ### Fixed
 

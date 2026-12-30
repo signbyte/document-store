@@ -166,6 +166,9 @@ func (p *Postgres) Insert(ctx context.Context, in InsertInput) (string, error) {
 	if len(in.InnerFiles) > 0 {
 		body["inner_files"] = in.InnerFiles
 	}
+	if in.HasSignatures != nil {
+		body["has_signatures"] = *in.HasSignatures
+	}
 
 	data, err := p.call(ctx, "document.insert", body)
 	if err != nil {

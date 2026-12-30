@@ -119,7 +119,12 @@ func (r *router) ingest(ctx *azugo.Context) {
 		// The gate's own look into a container may refuse repeated names too; the
 		// security event is owed whichever of the two sees them first.
 		if derr := packaging.CheckUpload(data); derr != nil {
-			r.refuseRepeatedNames(ctx, derr)
+			r.refuseUpload(ctx, derr)
+
+			return
+		}
+		if errors.Is(err, packaging.ErrAmbiguousArchive) {
+			r.refuseUpload(ctx, err)
 
 			return
 		}
@@ -172,8 +177,9 @@ func (r *router) ingest(ctx *azugo.Context) {
 	doc, err := r.Documents().Ingest(ctx, in)
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
-		if errors.Is(err, packaging.ErrDuplicateNames) {
-			r.refuseRepeatedNames(ctx, err)
+		if errors.Is(err, packaging.ErrDuplicateNames) || errors.Is(err, packaging.ErrChangedAfterSigning) ||
+			errors.Is(err, packaging.ErrMixedSignatures) {
+			r.refuseUpload(ctx, err)
 
 			return
 		}
@@ -272,9 +278,10 @@ func (r *router) resolveRetention(ctx *azugo.Context, rclass string) (ownerKind,
 	return store.PrincipalProduct, principal, tenantID, until, true
 }
 
-// refuseRepeatedNames refuses an uploaded container in which one name stands
-// twice: a security event, and the answer of an upload the gate refuses.
-func (r *router) refuseRepeatedNames(ctx *azugo.Context, err error) {
+// refuseUpload refuses an uploaded container in which one name stands twice, which
+// two programs could read differently, which was changed after it was signed, or which
+// is signed in two forms: a security event, and the answer of an upload the gate refuses.
+func (r *router) refuseUpload(ctx *azugo.Context, err error) {
 	r.Audit().IntegrityFailure(ctx, callerID(ctx), "upload refused: "+err.Error())
 	r.writeGateErr(ctx, err)
 }
@@ -1061,9 +1068,9 @@ func (r *router) chain(ctx *azugo.Context) {
 //
 // @operationId GetContainerDataObjects
 // @title Container data objects
-// @description Return an ASiC-E container's inner data objects (name + canonical SHA-256), for registering a parallel co-signature. 422 if the document is not a container.
+// @description Return an ASiC-E container's inner data objects (name + canonical SHA-256), for registering a parallel co-signature; notSignedByAll marks a file that not every signature covers. 422 if the document is not a container, or was changed after it was signed.
 // @success 200 DataObjectsResponse response.DataObjects "Inner data objects"
-// @failure 422 string string "Not an ASiC-E container"
+// @failure 422 string string "Not an ASiC-E container, or changed after it was signed"
 // @resource Documents
 // @route /api/v1/documents/{id}/data-objects [get].
 func (r *router) dataObjects(ctx *azugo.Context) {
@@ -1095,12 +1102,33 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 		return
 	}
 
+	// Worked out from the bytes, not taken from what was kept: this is the list a
+	// signature is made over.
+	_, notByAll, err := packaging.Coverage(data)
+	if errors.Is(err, packaging.ErrChangedAfterSigning) || errors.Is(err, packaging.ErrMixedSignatures) {
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+err.Error())
+		ctx.Error(pkerrors.NewProblem("err:document:changedAfterSigning",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithTitle("The document was changed after it was signed"),
+			pkerrors.WithDetail(err.Error())))
+
+		return
+	}
+	if err != nil {
+		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithDetail("could not read the container signatures: "+err.Error())))
+
+		return
+	}
+
 	out := response.DataObjects{ContainerID: doc.ID}
 	for _, o := range objs {
 		out.DataObjects = append(out.DataObjects, response.DataObject{
-			Name:        o.Name,
-			ContentHash: documents.CanonicalHash(o.Data),
-			Algorithm:   "SHA-256",
+			Name:           o.Name,
+			ContentHash:    documents.CanonicalHash(o.Data),
+			Algorithm:      "SHA-256",
+			NotSignedByAll: notByAll[o.Name],
 		})
 	}
 	ctx.JSON(&out)

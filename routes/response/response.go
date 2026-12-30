@@ -59,6 +59,9 @@ type InnerFile struct {
 	Name      string `json:"name"`
 	MediaType string `json:"mediaType,omitempty"`
 	Size      int64  `json:"size,omitempty"`
+	// NotSignedByAll: at least one signature in the container does not cover
+	// this file. Left out when false.
+	NotSignedByAll bool `json:"notSignedByAll,omitempty"`
 }
 
 // FromStore maps a store.Document to the response projection.
@@ -67,7 +70,7 @@ func FromStore(d *store.Document) Document {
 	if len(d.InnerFiles) > 0 {
 		inner = make([]InnerFile, len(d.InnerFiles))
 		for i, f := range d.InnerFiles {
-			inner[i] = InnerFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size}
+			inner[i] = InnerFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size, NotSignedByAll: f.NotSignedByAll}
 		}
 	}
 
@@ -136,7 +139,7 @@ func ChainFromStore(c *store.Chain) Chain {
 	if len(c.InnerFiles) > 0 {
 		inner = make([]InnerFile, len(c.InnerFiles))
 		for i, f := range c.InnerFiles {
-			inner[i] = InnerFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size}
+			inner[i] = InnerFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size, NotSignedByAll: f.NotSignedByAll}
 		}
 	}
 
@@ -232,6 +235,9 @@ type DataObject struct {
 	Name        string `json:"name"`
 	ContentHash string `json:"contentHash"` // base64 SHA-256
 	Algorithm   string `json:"algorithm"`   // "SHA-256"
+	// NotSignedByAll: at least one signature in the container does not cover
+	// this file. Left out when false.
+	NotSignedByAll bool `json:"notSignedByAll,omitempty"`
 }
 
 // DataObjects is the GET /api/v1/documents/{id}/data-objects result: the inner

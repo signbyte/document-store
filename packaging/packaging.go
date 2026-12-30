@@ -29,6 +29,10 @@ type File = asice.File
 // container, such as "mimetype", which the container needs itself.
 var ErrBadDocumentName = asice.ErrBadDocumentName
 
+// ErrAmbiguousArchive is returned for a container in which two programs could find
+// different files.
+var ErrAmbiguousArchive = asice.ErrAmbiguousArchive
+
 // MimeType is the ASiC-E container content type.
 const MimeType = asice.MimeType
 
@@ -48,7 +52,10 @@ type InnerFile struct {
 // neither of) via go-asice's own Inspect, so a non-container — or arbitrary bytes —
 // yields isContainer=false. The bytes are never trusted by filename/MIME. A ZIP
 // that names another type of itself (an OpenDocument text, which has a manifest
-// too) is not a container.
+// too) is not a container. Nor is one signed only in the CAdES form, which is not
+// read: kept as an ordinary file, a signature made here covers it whole, while
+// one put inside it would stand beside signatures that no validator counts with
+// it.
 func Inspect(data []byte) (files []InnerFile, isContainer bool) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil || !markedAsContainer(zr) {
@@ -56,7 +63,7 @@ func Inspect(data []byte) (files []InnerFile, isContainer bool) {
 	}
 
 	manifest, signatures, objects, err := asice.Inspect(data)
-	if err != nil || (len(manifest.Entries) == 0 && len(signatures) == 0) {
+	if err != nil || (len(signatures) == 0 && (len(manifest.Entries) == 0 || hasCAdESFile(zr))) {
 		return nil, false
 	}
 
@@ -66,6 +73,38 @@ func Inspect(data []byte) (files []InnerFile, isContainer bool) {
 	}
 
 	return files, true
+}
+
+// ErrChangedAfterSigning is returned for a container in which a file that a
+// signature names no longer fits it, or is not there.
+var ErrChangedAfterSigning = errors.New("the container was changed after it was signed: a file that a signature names does not fit it or is not there")
+
+// ErrMixedSignatures is returned for a container that holds both XAdES and CAdES
+// signatures: what the CAdES ones cover is not read.
+var ErrMixedSignatures = errors.New("the container holds signatures of two forms, XAdES and CAdES, and what the CAdES ones cover cannot be told")
+
+// Coverage tells whether a container is signed and which of its files not every
+// signature covers, by go-asice's rule. A file that does not fit a signature, or
+// is gone, is ErrChangedAfterSigning; signatures of two forms are
+// ErrMixedSignatures.
+func Coverage(container []byte) (signed bool, notSignedByAll map[string]bool, err error) {
+	c, err := asice.Coverage(container)
+	if err != nil {
+		return false, nil, err
+	}
+	if c.Altered() {
+		return false, nil, ErrChangedAfterSigning
+	}
+
+	if c.Unread > 0 && c.Signatures > 0 {
+		return false, nil, ErrMixedSignatures
+	}
+	notSignedByAll = map[string]bool{}
+	for _, name := range c.NotCoveredByAll() {
+		notSignedByAll[name] = true
+	}
+
+	return c.Signatures > 0, notSignedByAll, nil
 }
 
 // BuildUnsigned assembles a signature-less ASiC-E holding the documents in the
@@ -156,8 +195,18 @@ func markedAsContainer(zr *zip.Reader) bool {
 		}
 	}
 
+	return hasSignatureFile(zr) || slices.ContainsFunc(zr.File, func(f *zip.File) bool {
+		return f.Name == "META-INF/manifest.xml"
+	})
+}
+
+func hasSignatureFile(zr *zip.Reader) bool {
+	return slices.ContainsFunc(zr.File, func(f *zip.File) bool { return asice.IsSignatureFile(f.Name) })
+}
+
+func hasCAdESFile(zr *zip.Reader) bool {
 	return slices.ContainsFunc(zr.File, func(f *zip.File) bool {
-		return f.Name == "META-INF/manifest.xml" || isSignatureFile(f.Name)
+		return asice.IsSignatureFile(f.Name) && strings.HasSuffix(f.Name, ".p7s")
 	})
 }
 
@@ -292,7 +341,7 @@ func valuesOf(container []byte) map[string]bool {
 		return values
 	}
 	for _, f := range zr.File {
-		if !isSignatureFile(f.Name) {
+		if !asice.IsSignatureFile(f.Name) {
 			continue
 		}
 		var held bytes.Buffer
@@ -316,16 +365,6 @@ type signatures struct {
 	values map[string]int
 }
 
-// isSignatureFile reports whether an entry is a signature file by the names the
-// ASiC-E form gives them: *signatures*.xml, or *signature*.p7s for CAdES. Signing
-// applications number them in ways of their own, such as edoc-signatures-S1.xml.
-func isSignatureFile(name string) bool {
-	base, inMeta := strings.CutPrefix(strings.ToLower(name), "meta-inf/")
-
-	return inMeta && (strings.Contains(base, "signatures") && strings.HasSuffix(base, ".xml") ||
-		strings.Contains(base, "signature") && strings.HasSuffix(base, ".p7s"))
-}
-
 // contents lists a container's data objects as name and digest, sorted, and its
 // signatures.
 func contents(container []byte) (objects []string, signed signatures, err error) {
@@ -341,7 +380,7 @@ func contents(container []byte) (objects []string, signed signatures, err error)
 
 	left := int64(maxCompared)
 	for _, f := range zr.File {
-		signature := isSignatureFile(f.Name)
+		signature := asice.IsSignatureFile(f.Name)
 		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") ||
 			strings.HasPrefix(f.Name, "META-INF/") && !signature {
 			continue

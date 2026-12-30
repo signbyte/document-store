@@ -187,6 +187,7 @@ func (m *Memory) Insert(_ context.Context, in InsertInput) (string, error) {
 		RetentionClass:    rclass,
 		RetentionUntil:    in.RetentionUntil,
 		InnerFiles:        in.InnerFiles,
+		HasSignatures:     in.HasSignatures,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
@@ -723,10 +724,13 @@ func (m *Memory) GetChain(_ context.Context, caller Caller, id string) (*Chain, 
 // this double cannot tell one caller a chain is signed and another that it is
 // not — the disagreement that made a completed signing render as a draft.
 //
-// These two listing facts do not read the "no signatures yet" marker a freshly
-// bundled container carries (HasSignatures); the kind proxy stands in for it
-// here. The head lookup does read it (carriesSignature).
+// What was recorded about the row's signatures (HasSignatures) comes first; where
+// nothing was, the kind stands in for it.
 func chainHasSignatures(d *Document) bool {
+	if d.HasSignatures != nil {
+		return *d.HasSignatures || d.SignedAt != nil
+	}
+
 	return d.Kind != "source" || d.SignedAt != nil
 }
 

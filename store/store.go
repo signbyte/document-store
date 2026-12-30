@@ -69,6 +69,9 @@ type ManifestFile struct {
 	Name      string `json:"name"`
 	MediaType string `json:"mediaType,omitempty"`
 	Size      int64  `json:"size,omitempty"`
+	// NotSignedByAll marks a file of an uploaded container that at least one of
+	// its signatures does not cover.
+	NotSignedByAll bool `json:"notSignedByAll,omitempty"`
 }
 
 // The two retention classes. They name WHO decides when a document goes — the
@@ -121,8 +124,9 @@ type Document struct {
 	// chain signed here" for the dashboard classification.
 	SignedAt *time.Time `json:"signed_at,omitempty"`
 	// HasSignatures is what was recorded when the row was made: false for a
-	// bundle built here, which carries no signature; nil where nothing was
-	// recorded (an upload, a returned signed file). A signature applied to the
+	// bundle built here, which carries no signature; for an uploaded container
+	// whether it arrived with one; nil where nothing was recorded (any other
+	// upload, a returned signed file). A signature applied to the
 	// row later is told by SignedAt, not by this.
 	HasSignatures *bool `json:"has_signatures,omitempty"`
 	// ResultFrozen is the CHAIN's download freeze (a root-row flag the reads
@@ -141,8 +145,8 @@ type Document struct {
 // artifact where one exists (at most one lives per chain), else the uploaded
 // source. The "always latest" listing row: a consumer never sees a chain's
 // source next to its signed result as two rows. HasSignatures reports that the
-// head carries signatures (any non-source kind — including a file that arrived
-// already signed); PlatformSigned reports the head was produced by a signing
+// head carries signatures (any non-source kind, a file that arrived already
+// signed among them, but for a container recorded as holding none); PlatformSigned reports the head was produced by a signing
 // here (it derives from a parent) rather than being the upload itself;
 // ChainCreatedAt is when the chain started (the root's created_at, falling
 // back to the head's when the root row is gone).
@@ -222,6 +226,9 @@ type InsertInput struct {
 	// InnerFiles is the ASiC-E inner-file manifest to persist for a container
 	// (captured from go-asice Inspect at write time); nil for a plain source.
 	InnerFiles []ManifestFile
+	// HasSignatures says whether an uploaded container arrived with a signature;
+	// nil for every other row.
+	HasSignatures *bool
 }
 
 // PurgedRef is one document's bytes-location refs returned by MarkDeleted /

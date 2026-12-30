@@ -106,7 +106,13 @@ type IngestInput struct {
 // inner-file manifest captured, whatever the caller).
 //
 // A container in which one name stands twice is refused
-// (packaging.ErrDuplicateNames), and nothing is stored.
+// (packaging.ErrDuplicateNames), and so is an uploaded one that was changed
+// after it was signed (packaging.ErrChangedAfterSigning) or holds signatures of
+// two forms (packaging.ErrMixedSignatures); nothing is stored.
+//
+// For an uploaded container (no Kind given) the row records whether it holds a
+// signature, and which of its files not every signature covers. A signature made
+// here covers every file, so those marks hold for the life of the document.
 func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, error) {
 	if err := packaging.CheckUpload(in.Data); err != nil {
 		return nil, err
@@ -124,8 +130,16 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 	// unzipping. Assembled/co-signed containers set Kind explicitly — their inner
 	// files are still captured here. A plain source yields nothing.
 	var innerFiles []store.ManifestFile
+	var hasSignatures *bool
 	if files, isContainer := packaging.Inspect(in.Data); isContainer {
+		var notByAll map[string]bool
 		if in.Kind == "" {
+			signed, marked, err := packaging.Coverage(in.Data)
+			if err != nil {
+				return nil, err
+			}
+			hasSignatures, notByAll = &signed, marked
+
 			in.Kind = "container"
 			if in.Status == "" {
 				in.Status = "signed"
@@ -133,7 +147,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 		}
 		innerFiles = make([]store.ManifestFile, len(files))
 		for i, f := range files {
-			innerFiles[i] = store.ManifestFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size}
+			innerFiles[i] = store.ManifestFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size, NotSignedByAll: notByAll[f.Name]}
 		}
 	}
 
@@ -171,6 +185,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 		RetentionClass:    in.RetentionClass,
 		RetentionUntil:    s.retentionFor(in),
 		InnerFiles:        innerFiles,
+		HasSignatures:     hasSignatures,
 	})
 	if err != nil {
 		// Roll back the orphan blob so a failed insert leaves nothing behind.

@@ -163,6 +163,20 @@ func TestSameDocumentsKeepsEverySignature(t *testing.T) {
 	}
 }
 
+// What counts as a signature file is what the signature library says, for the
+// comparison of two containers as for reading one.
+func TestSignatureFilesAreTheLibrarys(t *testing.T) {
+	mime, doc := entry{"mimetype", MimeType}, entry{"a.txt", "alpha"}
+	stored := zipOf(t, mime, doc, entry{"META-INF/signature1.xml", signedWith("b25l", "")})
+
+	if err := SameDocuments(stored, zipOf(t, mime, doc)); err == nil {
+		t.Error("a container that lost its signature file is accepted")
+	}
+	if !HoldsSignatures(stored, stored) {
+		t.Error("the signature in the file is not found")
+	}
+}
+
 // A file that is large once unpacked is compared like any other.
 func TestSameDocumentsComparesLargeFiles(t *testing.T) {
 	big := strings.Repeat("0123456789abcdef", 65<<16) // 65 MiB
