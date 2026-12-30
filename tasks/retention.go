@@ -79,7 +79,8 @@ func (t *retentionTask) runOnce(ctx context.Context) {
 	}
 
 	total := 0
-	for {
+	// A batch taken while stopping would lose its rows and keep its files.
+	for !t.cfg.Service.Stopping() {
 		n, err := t.cfg.Service.Sweep(ctx, now, batch)
 		if err != nil {
 			t.log().Error("retention sweep failed", zap.Error(err))

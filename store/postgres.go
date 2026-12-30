@@ -126,12 +126,19 @@ func (p *Postgres) call(ctx context.Context, proc string, in any) (json.RawMessa
 			}
 		}
 
+		if unreachable(err) {
+			err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+		if outcomeUnknown(err) {
+			err = fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+		}
+
 		return nil, fmt.Errorf("store: %s: %w", proc, err)
 	}
 
 	var env envelope
 	if err := json.Unmarshal(out, &env); err != nil {
-		return nil, fmt.Errorf("store: %s: decode result: %w", proc, err)
+		return nil, fmt.Errorf("store: %s: decode result: %w: %w", proc, ErrOutcomeUnknown, err)
 	}
 	if env.Result != "success" {
 		return nil, refusal(proc, env)
@@ -166,6 +173,9 @@ func (p *Postgres) Insert(ctx context.Context, in InsertInput) (string, error) {
 	if len(in.InnerFiles) > 0 {
 		body["inner_files"] = in.InnerFiles
 	}
+	if in.HasSignatures != nil {
+		body["has_signatures"] = *in.HasSignatures
+	}
 
 	data, err := p.call(ctx, "document.insert", body)
 	if err != nil {
@@ -176,7 +186,7 @@ func (p *Postgres) Insert(ctx context.Context, in InsertInput) (string, error) {
 		ID string `json:"id"`
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
-		return "", fmt.Errorf("store: insert: decode: %w", err)
+		return "", fmt.Errorf("store: insert: decode: %w: %w", ErrOutcomeUnknown, err)
 	}
 
 	return res.ID, nil
@@ -208,7 +218,7 @@ func (p *Postgres) ReplaceContainerBlob(ctx context.Context, in ReplaceInput) (*
 		OldEncryptionKeyRef string    `json:"oldEncryptionKeyRef"`
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, nil, fmt.Errorf("store: replace_container_blob: decode: %w", err)
+		return nil, nil, fmt.Errorf("store: replace_container_blob: decode: %w: %w", ErrOutcomeUnknown, err)
 	}
 
 	return res.Document, &PurgedRef{ID: in.ID, StorageRef: res.OldStorageRef, EncryptionKeyRef: res.OldEncryptionKeyRef}, nil
@@ -244,7 +254,7 @@ func (p *Postgres) Bundle(ctx context.Context, in BundleInput) (string, []Purged
 		Absorbed []PurgedRef `json:"absorbed"`
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
-		return "", nil, fmt.Errorf("store: bundle_sources: decode: %w", err)
+		return "", nil, fmt.Errorf("store: bundle_sources: decode: %w: %w", ErrOutcomeUnknown, err)
 	}
 
 	return res.ID, res.Absorbed, nil
@@ -279,7 +289,7 @@ func (p *Postgres) Rebundle(ctx context.Context, in RebundleInput) (*Document, *
 		Absorbed            []PurgedRef `json:"absorbed"`
 	}
 	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, nil, nil, fmt.Errorf("store: rebundle_container: decode: %w", err)
+		return nil, nil, nil, fmt.Errorf("store: rebundle_container: decode: %w: %w", ErrOutcomeUnknown, err)
 	}
 
 	old := &PurgedRef{ID: in.ID, StorageRef: res.OldStorageRef, EncryptionKeyRef: res.OldEncryptionKeyRef}

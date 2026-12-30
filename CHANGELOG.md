@@ -3,6 +3,119 @@
 Notable changes to this service, newest first, per release. This file is written for whoever
 runs the service or integrates against it.
 
+## v0.4.3
+
+### Which files of a container its signatures cover
+
+- **An uploaded container says which of its files not every signature covers.** `innerFiles[].notSignedByAll` in every
+  answer that lists inner files, and `dataObjects[].notSignedByAll` on `GET /api/v1/documents/{id}/data-objects`; left
+  out when false. Without a signature in the container nothing is marked. **What to do:** show the mark, and ask the
+  person before they sign such a file.
+- **A signed container put into another container is looked into.** When a file in it is not covered by every one of
+  its signatures, the container is listed with `notSignedByAll` and, beside it, `innerFiles[].holdsUnsignedFile`: in an
+  uploaded container, and in a set of documents put together here, which has no signature of its own yet. The second
+  field is left out when the outer signatures do not cover the inner container itself.
+  - One level is looked at: a container in a container in a container is not.
+  - An inner container that was changed after it was signed, or that cannot be read, is marked the same way.
+  - All inner containers together are unpacked up to 512 MiB, and their signature files and file lists up to 32 MiB of
+    that. One that is over it is marked.
+  - A set put together before this release has no marks in what is kept until it is changed.
+- **A container uploaded before this release has no marks in what is kept** (`data-objects` works them out from the
+  file each time), so one with a file that not every signature covers is refused at signing and has to be uploaded
+  again. **What to do:** before the deployment, look whether such a signing waits.
+- **A container signed only in the CAdES form (`.p7s`) is kept as an ordinary file** (`hasSignatures: false`), with or
+  without a `manifest.xml`: a signature made here covers it whole and leaves the signatures inside it as they are.
+- **A container that holds both XAdES and CAdES signatures is refused:** the upload answers
+  `422 err:document:malformedUpload`, `data-objects` of one stored earlier `422 err:document:changedAfterSigning`,
+  and both record a `document.integrity_failure` security event.
+- **What counts as a signature file is what the European validator takes for one:** under `META-INF/` at any depth,
+  `signature` in the name, no `Manifest`, ending `.xml` or `.p7s`; the case of the letters counts.
+- **A container that was changed after it was signed is refused.** A file that a signature names and that no longer
+  fits it, or is not there: the upload answers `422 err:document:malformedUpload` and nothing is stored;
+  `data-objects` of such a container stored earlier answers `422 err:document:changedAfterSigning`. Both record a
+  `document.integrity_failure` security event. A container that holds signatures and none of the files they name is
+  refused the same way.
+- **An uploaded container without a signature is no longer shown as signed** (`hasSignatures: false`). It stays
+  unchangeable, and takes its first signature as before; `/head` gives no signed head until then.
+- **What to do:** upgrade the database first, so that `document.insert` takes `has_signatures`.
+
+### Security
+
+- **A container that holds two files of one name is refused.** A ZIP may hold `contract.pdf` twice: one of the two was
+  compared with the signature, and the other could be handed out by that name. `contract.pdf`, `./contract.pdf` and
+  `.\contract.pdf` are one name; letter case is kept. An ordinary ZIP that is no container is stored as before.
+  - An upload of such a container answers `422 err:document:malformedUpload` and nothing is stored.
+  - Assembling from two uploaded documents of one name answers `422 err:document:packagingFailed`.
+  - A new form of a stored document that holds one name twice answers `422 err:document:notTheSameDocument`.
+  - Each of these records a `document.integrity_failure` security event.
+- **Such a container stored earlier:** no inner file is handed out, nor listed with its hash, and it cannot be
+  completed, co-signed or rebundled (`422 err:document:packagingFailed`, with the same security event). Its record still
+  names its files, and the whole file can still be downloaded.
+  **What to do:** nothing before the upgrade. When one of these events names a stored document, do not rely on any
+  reading of its inner files made before: get the document signed again from the original files.
+- **Other archives that two programs could read differently** are refused as far as go-asice v1.8.0 refuses them, with
+  the same security event; this release is built with it.
+
+### Fixed
+
+- **A source file called `mimetype`, or one whose name cannot stand in a container, is refused when it is bundled** with
+  `422 err:document:notBundleable`; it was `500 err:document:internal`.
+- **An OpenDocument file (`.odt`, `.ods`, `.odp`) is stored as the ordinary file it is.** It was recorded as a signed
+  container (`kind` `container`, `status` `signed`) with its inner parts listed as files, because it carries a manifest
+  as a container does, and a signature would have gone inside it. The type the file names of itself decides now.
+  **What to do:** such a file uploaded before keeps its old record; upload it again to sign it.
+
+### Outages, limits and names
+
+- **Every route answers `503 err:document:unavailable` with `Retry-After` while the database does not answer**: listing,
+  upload, replacing, deleting and the rest, where only the reading of a file's content did. It was
+  `500 err:document:internal`. A refusal by the database stays what it was, and a fault in the service or its SQL stays
+  `500`. An alert that counted `500` for a database outage sees `503`.
+- **A write whose answer from the database is lost keeps its file.** Upload, replacing, bundling and the signature
+  routes removed the new file after any database error, also when the database had saved the record and only the
+  answer was lost: the record then pointed at a file that was gone. The new file is now removed only when it is certain
+  that nothing was saved.
+- **Watch for a file left without a record.** Nothing clears such files by itself, and they hold people's documents.
+  An error line names one in `object_key` (the object in the store is `S3_PREFIX` followed by that key) where it is
+  known: a new file whose record may or may not have been saved, a file that could not be removed, a write the file
+  store never answered, and what is left while the service stops. **Not every such file has a line:** when the
+  database's answer to a delete, to the retention sweep or to a replacement is lost, or the service dies between
+  writing a file and saving its record, the old or new file stays unnamed. Nobody can open it through the service, as
+  its key stood only in the record. **What to do:** alert on error lines that carry `object_key`, and remove an object
+  no record holds as its storage reference; comparing the store's objects with the records finds the unnamed ones.
+- **While the file store refuses a write, or does not answer it in time, the upload, replacing, bundling and signature
+  routes answer `503 err:document:unavailable` with `Retry-After`** and save nothing. It was
+  `500 err:document:internal`, or no answer at all. A write may take 30 seconds and one more for every MiB of the file.
+- **A stop of the service no longer waits for removals from a file store that does not answer.** The keys that are left
+  are written to the log, and the retention sweep takes no further batch.
+- **No refusal writes a file's name into a security event, a log line or the answer's detail**, as a name may hold a
+  person's name and number. **The exception is the request log for `data-objects/{name}`**, which writes the path, and the name is in it. A refused name with a turning character is told by the character (`U+202E`). A reader of
+  those events and details gets the reason without the name.
+- **The upload's answer says `hasSignatures: true` for every container stored as signed**, also one without the strict
+  mark, for which it said `false`.
+- **A container stored before the bounds, and over them, still takes its archive timestamp.** A new signature by SHA-1
+  is refused there too.
+- **The route for a timestamped form (`archived`) holds a container to the rules of the other signature routes:** over
+  the reading bounds it is `413 err:document:fileTooLarge`, and a signature that was not in the stored container and
+  names a file by SHA-1 is `422 err:document:packagingFailed`. Signatures that stood before are not judged. A PDF is as
+  before.
+- **A container with a signature file between 32 and 48 MiB can be signed again**: it was taken at the upload, and the
+  new signature was then refused as `notTheSameDocument` with a high-severity event.
+- **An uploaded container that holds a name with a character that turns the direction of writing is refused**
+  (`422 err:document:malformedUpload`, with a `document.integrity_failure` security event): such a name can show a false
+  ending. The same holds for a container assembled here and for a new form of a stored one that brings such a name in. A
+  container stored before is read and signed as before.
+- **A new signature that names a file by SHA-1 is refused** with `422 err:document:packagingFailed` by `complete`,
+  `add-signature` and `assemble`, and nothing is stored; before, it was stored. A container already signed that way is
+  still taken. **What to do:** a signer that makes such signatures has to move to SHA-256.
+- **A container with too much in it is refused with `413 err:document:fileTooLarge`**: one that unpacks to more than
+  128 MiB, or whose signature files and manifest hold more than 48 MiB or 100,000 XML elements and attributes. This
+  holds for uploads and new signatures, and for reading the files of a container stored before (`data-objects`, which
+  answered `422`). It records no integrity event. A ZIP without the strict container mark (a first entry `mimetype`, not packed, naming ASiC-E) is still recorded as a container when it has a manifest or a signature file and can be read within the bounds. It is an ordinary unsigned file when its first entry `mimetype` names another type, when it cannot be read within the bounds, or when it holds neither a signature nor a list of files.
+- **A PDF form with an empty place to sign is no longer taken as signed**, and a PDF is no longer parsed at the upload.
+- **go-asice v1.8.0** (was v1.7.0), **go-docgate v1.0.9** (was v1.0.8), **go-authbyte v0.58.0** (was v0.54.0),
+  **go-gdpr-audit v1.6.0** (was v1.5.0), **go-sec-events v1.6.0** (was v1.5.0) and **pgx v5.14.1** (was v5.13.0).
+
 ## v0.4.2
 
 ### Fixed
