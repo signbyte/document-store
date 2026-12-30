@@ -10,7 +10,9 @@ package packaging
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -83,28 +85,191 @@ var ErrChangedAfterSigning = errors.New("the container was changed after it was 
 // signatures: what the CAdES ones cover is not read.
 var ErrMixedSignatures = errors.New("the container holds signatures of two forms, XAdES and CAdES, and what the CAdES ones cover cannot be told")
 
+// FileMarks says what a person is told about the files of a container before
+// they sign it.
+type FileMarks struct {
+	// Signed: the container holds a signature.
+	Signed bool
+	// NotSignedByAll names the files to be confirmed: not every signature of the
+	// container covers them, or HoldsUnsigned.
+	NotSignedByAll map[string]bool
+	// HoldsUnsigned names those of them that are marked only for what is inside:
+	// signed containers themselves, with a file that not everybody signed.
+	HoldsUnsigned map[string]bool
+}
+
 // Coverage tells whether a container is signed and which of its files not every
 // signature covers, by go-asice's rule. A file that does not fit a signature, or
 // is gone, is ErrChangedAfterSigning; signatures of two forms are
 // ErrMixedSignatures.
-func Coverage(container []byte) (signed bool, notSignedByAll map[string]bool, err error) {
+//
+// A file that is a signed container itself is looked into, one level deep, also
+// when the outer container has no signature yet (see holdsUnsigned).
+func Coverage(container []byte) (FileMarks, error) {
 	c, err := asice.Coverage(container)
 	if err != nil {
-		return false, nil, err
+		return FileMarks{}, err
 	}
 	if c.Altered() {
-		return false, nil, ErrChangedAfterSigning
+		return FileMarks{}, ErrChangedAfterSigning
 	}
-
 	if c.Unread > 0 && c.Signatures > 0 {
-		return false, nil, ErrMixedSignatures
-	}
-	notSignedByAll = map[string]bool{}
-	for _, name := range c.NotCoveredByAll() {
-		notSignedByAll[name] = true
+		return FileMarks{}, ErrMixedSignatures
 	}
 
-	return c.Signatures > 0, notSignedByAll, nil
+	marks := FileMarks{Signed: c.Signatures > 0, NotSignedByAll: map[string]bool{}, HoldsUnsigned: map[string]bool{}}
+	for _, name := range c.NotCoveredByAll() {
+		marks.NotSignedByAll[name] = true
+	}
+	inside, err := filesHoldingUnsigned(container, c.Files)
+	if err != nil {
+		return FileMarks{}, err
+	}
+	for _, name := range inside {
+		if !marks.NotSignedByAll[name] {
+			marks.NotSignedByAll[name], marks.HoldsUnsigned[name] = true, true
+		}
+	}
+
+	return marks, nil
+}
+
+// insideRoom bounds what is unpacked of all the containers inside one container
+// together: a small file may hold many, each made to unpack to much. Nothing of it
+// is held, so this bounds time, not memory.
+type insideRoom struct {
+	unpacked int64 // of all their files
+	read     int64 // of those files that are read as XML, which takes far longer
+}
+
+func newInsideRoom() *insideRoom { return &insideRoom{unpacked: 512 << 20, read: 32 << 20} }
+
+// take unpacks an entry for its length alone.
+func (r *insideRoom) take(f *zip.File) error {
+	most, isRead := r.unpacked, strings.HasPrefix(f.Name, "META-INF/")
+	if isRead {
+		most = min(most, r.read)
+	}
+	n, err := unpack(f, io.Discard, most)
+	r.unpacked -= n
+	if isRead {
+		r.read -= n
+	}
+
+	return err
+}
+
+// maxListed bounds how many entries a ZIP inside a container may seem to list: a
+// record of each is held once it is opened.
+const maxListed = 1 << 16
+
+// filesHoldingUnsigned names the files of a container that holdsUnsigned. The
+// files are read under the limits that DataObjects has: a container with a larger
+// one is not signed here at all, so nothing is said of it.
+func filesHoldingUnsigned(container []byte, files []asice.FileCoverage) ([]string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(container), int64(len(container)))
+	if err != nil {
+		return nil, err
+	}
+	object := make(map[string]bool, len(files))
+	for _, f := range files {
+		object[f.Name] = true
+	}
+
+	var names []string
+	left, inside := asice.DefaultLimits.MaxTotalBytes, newInsideRoom()
+	for _, f := range zr.File {
+		if !object[f.Name] {
+			continue
+		}
+		data, err := readZIP(f, min(left, asice.DefaultLimits.MaxEntryBytes))
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", f.Name, err)
+		}
+		left -= int64(len(data))
+		if holdsUnsigned(data, inside) {
+			names = append(names, f.Name)
+		}
+	}
+
+	return names, nil
+}
+
+// readZIP returns the bytes of an entry that starts as a ZIP does. Nil for any
+// other, and for one longer than most.
+func readZIP(f *zip.File, most int64) ([]byte, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+
+	const start = "PK\x03\x04"
+	var held bytes.Buffer
+	if _, err := io.CopyN(&held, rc, int64(len(start))); errors.Is(err, io.EOF) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if held.String() != start {
+		return nil, nil
+	}
+	held.Grow(int(min(f.UncompressedSize64, uint64(most)))) //nolint:gosec // most is an entry's limit
+	if _, err := io.Copy(&held, io.LimitReader(rc, most+1-int64(len(start)))); err != nil {
+		return nil, err
+	}
+	if int64(held.Len()) > most {
+		return nil, nil
+	}
+
+	return held.Bytes(), nil
+}
+
+// holdsUnsigned reports that data is a signed container with a file that not
+// every one of its signatures covers. One that was changed after it was signed, or
+// of which this cannot be told, counts as such: uploaded by itself it would be
+// refused.
+func holdsUnsigned(data []byte, room *insideRoom) bool {
+	// A ZIP has its file names in plain bytes, those that its directory leaves out
+	// as well: without these two it holds no signature file.
+	if !bytes.Contains(data, []byte("META-INF/")) || !bytes.Contains(data, []byte("signature")) {
+		return false
+	}
+	if bytes.Count(data, []byte("PK\x01\x02")) > maxListed {
+		return true
+	}
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return true
+	}
+	// Whether it is signed is go-asice's to say, not the directory's: a program
+	// that reads from the front may find a signature that the directory hides.
+	if !markedAsContainer(zr) && !startsAsContainer(data) {
+		return false
+	}
+	if len(zr.File) > asice.DefaultLimits.MaxEntries {
+		return true
+	}
+
+	// go-asice bounds each container by itself, and unpacks a file whatever size
+	// the archive says it has. So they are all measured first, against one bound.
+	// The same bytes listed again and again would be read as often.
+	packed := uint64(len(data))
+	for _, f := range zr.File {
+		if f.CompressedSize64 > packed {
+			return true
+		}
+		packed -= f.CompressedSize64
+	}
+	for _, f := range zr.File {
+		if err := room.take(f); err != nil {
+			return true
+		}
+	}
+
+	c, err := asice.Coverage(data)
+
+	return err != nil || c.Altered() || c.Unread > 0 && c.Signatures > 0 || len(c.NotCoveredByAll()) > 0
 }
 
 // BuildUnsigned assembles a signature-less ASiC-E holding the documents in the
@@ -189,15 +354,43 @@ func markedAsContainer(zr *zip.Reader) bool {
 	if len(zr.File) > 0 && zr.File[0].Name == "mimetype" {
 		var held bytes.Buffer
 		if _, err := unpack(zr.File[0], &held, maxTypeName); err == nil {
-			kind := strings.TrimSpace(strings.TrimPrefix(held.String(), "\uFEFF"))
-
-			return strings.HasPrefix(kind, "application/vnd.etsi.asic-") || strings.HasPrefix(kind, "application/vnd.bdoc")
+			return namesContainer(held.String())
 		}
 	}
 
 	return hasSignatureFile(zr) || slices.ContainsFunc(zr.File, func(f *zip.File) bool {
 		return f.Name == "META-INF/manifest.xml"
 	})
+}
+
+// namesContainer tells whether the content of a "mimetype" entry is a container's.
+func namesContainer(mimetype string) bool {
+	kind := strings.TrimSpace(strings.TrimPrefix(mimetype, "\uFEFF"))
+
+	return strings.HasPrefix(kind, "application/vnd.etsi.asic-") || strings.HasPrefix(kind, "application/vnd.bdoc")
+}
+
+// startsAsContainer tells whether the first file in an archive, as a program that
+// reads from the front finds it, says that this is a container.
+func startsAsContainer(data []byte) bool {
+	const fixed = 30 // the part of a record in front of the name
+	if len(data) < fixed {
+		return false
+	}
+	method := binary.LittleEndian.Uint16(data[8:])
+	name := fixed + int(binary.LittleEndian.Uint16(data[26:]))
+	from := name + int(binary.LittleEndian.Uint16(data[28:]))
+	if from > len(data) || string(data[fixed:name]) != "mimetype" {
+		return false
+	}
+
+	var content io.Reader = bytes.NewReader(data[from:min(len(data), from+4*maxTypeName)])
+	if method == zip.Deflate {
+		content = flate.NewReader(content)
+	}
+	kind, _ := io.ReadAll(io.LimitReader(content, maxTypeName))
+
+	return namesContainer(string(kind))
 }
 
 func hasSignatureFile(zr *zip.Reader) bool {

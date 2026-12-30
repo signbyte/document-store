@@ -1068,7 +1068,7 @@ func (r *router) chain(ctx *azugo.Context) {
 //
 // @operationId GetContainerDataObjects
 // @title Container data objects
-// @description Return an ASiC-E container's inner data objects (name + canonical SHA-256), for registering a parallel co-signature; notSignedByAll marks a file that not every signature covers. 422 if the document is not a container, or was changed after it was signed.
+// @description Return an ASiC-E container's inner data objects (name + canonical SHA-256), for registering a parallel co-signature; notSignedByAll marks a file that not every signature covers, or that is a signed container holding such a file. 422 if the document is not a container, or was changed after it was signed.
 // @success 200 DataObjectsResponse response.DataObjects "Inner data objects"
 // @failure 422 string string "Not an ASiC-E container, or changed after it was signed"
 // @resource Documents
@@ -1104,7 +1104,7 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 
 	// Worked out from the bytes, not taken from what was kept: this is the list a
 	// signature is made over.
-	_, notByAll, err := packaging.Coverage(data)
+	marks, err := packaging.Coverage(data)
 	if errors.Is(err, packaging.ErrChangedAfterSigning) || errors.Is(err, packaging.ErrMixedSignatures) {
 		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+err.Error())
 		ctx.Error(pkerrors.NewProblem("err:document:changedAfterSigning",
@@ -1128,7 +1128,7 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 			Name:           o.Name,
 			ContentHash:    documents.CanonicalHash(o.Data),
 			Algorithm:      "SHA-256",
-			NotSignedByAll: notByAll[o.Name],
+			NotSignedByAll: marks.NotSignedByAll[o.Name],
 		})
 	}
 	ctx.JSON(&out)

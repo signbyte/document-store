@@ -111,8 +111,9 @@ type IngestInput struct {
 // two forms (packaging.ErrMixedSignatures); nothing is stored.
 //
 // For an uploaded container (no Kind given) the row records whether it holds a
-// signature, and which of its files not every signature covers. A signature made
-// here covers every file, so those marks hold for the life of the document.
+// signature. For every container it records which of its files not every signature
+// covers, and which hold such a file themselves. A signature made here covers every
+// file, so those marks hold for the life of the document.
 func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, error) {
 	if err := packaging.CheckUpload(in.Data); err != nil {
 		return nil, err
@@ -132,23 +133,19 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 	var innerFiles []store.ManifestFile
 	var hasSignatures *bool
 	if files, isContainer := packaging.Inspect(in.Data); isContainer {
-		var notByAll map[string]bool
+		marks, err := packaging.Coverage(in.Data)
 		if in.Kind == "" {
-			signed, marked, err := packaging.Coverage(in.Data)
 			if err != nil {
 				return nil, err
 			}
-			hasSignatures, notByAll = &signed, marked
+			hasSignatures = &marks.Signed
 
 			in.Kind = "container"
 			if in.Status == "" {
 				in.Status = "signed"
 			}
 		}
-		innerFiles = make([]store.ManifestFile, len(files))
-		for i, f := range files {
-			innerFiles[i] = store.ManifestFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size, NotSignedByAll: notByAll[f.Name]}
-		}
+		innerFiles = manifestFiles(files, marks)
 	}
 
 	hash := CanonicalHash(in.Data)
@@ -265,15 +262,27 @@ func bundleFilename(first string) string {
 	return first + ".asice"
 }
 
-// manifestFiles captures a container's inner-file manifest for the metadata row.
-func manifestFiles(container []byte) []store.ManifestFile {
-	inner, _ := packaging.Inspect(container)
+// manifestFiles is a container's inner-file manifest for the metadata row.
+func manifestFiles(inner []packaging.InnerFile, marks packaging.FileMarks) []store.ManifestFile {
 	files := make([]store.ManifestFile, len(inner))
 	for i, f := range inner {
-		files[i] = store.ManifestFile{Name: f.Name, MediaType: f.MediaType, Size: f.Size}
+		files[i] = store.ManifestFile{
+			Name: f.Name, MediaType: f.MediaType, Size: f.Size,
+			NotSignedByAll: marks.NotSignedByAll[f.Name], HoldsUnsignedFile: marks.HoldsUnsigned[f.Name],
+		}
 	}
 
 	return files
+}
+
+// bundleFiles is the manifest of a bundle made here. Nobody has signed the bundle
+// itself, so a file is marked only for what it holds. One that cannot be read is
+// kept without marks: the list a signature is made over is refused for it.
+func bundleFiles(bundle []byte) []store.ManifestFile {
+	inner, _ := packaging.Inspect(bundle)
+	marks, _ := packaging.Coverage(bundle)
+
+	return manifestFiles(inner, marks)
 }
 
 // sealAndStore envelope-encrypts bytes with a fresh data key and stores the
@@ -345,7 +354,7 @@ func (s *Service) Bundle(ctx context.Context, owner, tenantID string, sourceIDs 
 		Size:             int64(len(bundle)),
 		EncryptionKeyRef: keyRef,
 		RetentionUntil:   time.Now().Add(s.ttl),
-		InnerFiles:       manifestFiles(bundle),
+		InnerFiles:       bundleFiles(bundle),
 	})
 	if err != nil {
 		// Roll back the orphan blob so a failed bundle leaves nothing behind.
@@ -436,7 +445,7 @@ func (s *Service) Rebundle(ctx context.Context, owner, id string, entries []Bund
 		ContentHash:      CanonicalHash(bundle),
 		Size:             int64(len(bundle)),
 		EncryptionKeyRef: keyRef,
-		InnerFiles:       manifestFiles(bundle),
+		InnerFiles:       bundleFiles(bundle),
 		AbsorbSourceIDs:  absorb,
 	})
 	if err != nil {

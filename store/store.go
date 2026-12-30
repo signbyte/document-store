@@ -70,8 +70,11 @@ type ManifestFile struct {
 	MediaType string `json:"mediaType,omitempty"`
 	Size      int64  `json:"size,omitempty"`
 	// NotSignedByAll marks a file of an uploaded container that at least one of
-	// its signatures does not cover.
+	// its signatures does not cover, or that HoldsUnsignedFile.
 	NotSignedByAll bool `json:"notSignedByAll,omitempty"`
+	// HoldsUnsignedFile says that the file is marked only for what is inside it: it
+	// is a signed container itself, with a file that not everybody signed.
+	HoldsUnsignedFile bool `json:"holdsUnsignedFile,omitempty"`
 }
 
 // The two retention classes. They name WHO decides when a document goes — the

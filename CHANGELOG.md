@@ -11,6 +11,15 @@ runs the service or integrates against it.
   answer that lists inner files, and `dataObjects[].notSignedByAll` on `GET /api/v1/documents/{id}/data-objects`; left
   out when false. Without a signature in the container nothing is marked. **What to do:** show the mark, and ask the
   person before they sign such a file.
+- **A signed container put into another container is looked into.** When a file in it is not covered by every one of
+  its signatures, the container is listed with `notSignedByAll` and, beside it, `innerFiles[].holdsUnsignedFile`: in an
+  uploaded container, and in a set of documents put together here, which has no signature of its own yet. The second
+  field is left out when the outer signatures do not cover the inner container itself.
+  - One level is looked at: a container in a container in a container is not.
+  - An inner container that was changed after it was signed, or that cannot be read, is marked the same way.
+  - All inner containers together are unpacked up to 512 MiB, and their signature files and file lists up to 32 MiB of
+    that. One that is over it is marked.
+  - A set put together before this release has no marks in what is kept until it is changed.
 - **A container uploaded before this release has no marks in what is kept** (`data-objects` works them out from the
   file each time), so one with a file that not every signature covers is refused at signing and has to be uploaded
   again. **What to do:** before the deployment, look whether such a signing waits.
