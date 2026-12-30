@@ -124,8 +124,8 @@ func TestAssembleRefusesTwoDocumentsOfOneName(t *testing.T) {
 		forged := File{Name: name, Data: []byte(forgedText)}
 		for _, docs := range [][]File{{forged, genuine}, {genuine, forged}} {
 			_, err := Assemble(docs, signatures)
-			if !errors.Is(err, ErrDuplicateNames) || !strings.Contains(err.Error(), "contract.pdf") {
-				t.Errorf("%s: want ErrDuplicateNames naming the file, got %v", name, err)
+			if !errors.Is(err, ErrDuplicateNames) || strings.Contains(err.Error(), "contract") {
+				t.Errorf("%s: want ErrDuplicateNames naming no file, got %v", name, err)
 			}
 		}
 	}

@@ -178,7 +178,8 @@ func (r *router) ingest(ctx *azugo.Context) {
 	if err != nil {
 		r.Audit().IngestOutcome(ctx, caller, false)
 		if errors.Is(err, packaging.ErrDuplicateNames) || errors.Is(err, packaging.ErrChangedAfterSigning) ||
-			errors.Is(err, packaging.ErrMixedSignatures) {
+			errors.Is(err, packaging.ErrMixedSignatures) ||
+			errors.Is(err, packaging.ErrTurningName) {
 			r.refuseUpload(ctx, err)
 
 			return
@@ -191,6 +192,13 @@ func (r *router) ingest(ctx *azugo.Context) {
 	r.Audit().IngestOutcome(ctx, caller, true)
 	r.Audit().Uploaded(ctx, caller, doc)
 
+	// What was stored says it for a container; the gate looks only at one with
+	// the strict mark.
+	signed := gate.HasSignatures
+	if doc.HasSignatures != nil {
+		signed = *doc.HasSignatures
+	}
+
 	ctx.StatusCode(fasthttp.StatusCreated)
 	ctx.JSON(&response.Ingested{
 		ID:                doc.ID,
@@ -199,7 +207,7 @@ func (r *router) ingest(ctx *azugo.Context) {
 		Size:              doc.Size,
 		PreservationClass: doc.PreservationClass,
 		RetentionClass:    doc.RetentionClass,
-		HasSignatures:     gate.HasSignatures,
+		HasSignatures:     signed,
 	})
 }
 
@@ -282,7 +290,7 @@ func (r *router) resolveRetention(ctx *azugo.Context, rclass string) (ownerKind,
 // two programs could read differently, which was changed after it was signed, or which
 // is signed in two forms: a security event, and the answer of an upload the gate refuses.
 func (r *router) refuseUpload(ctx *azugo.Context, err error) {
-	r.Audit().IntegrityFailure(ctx, callerID(ctx), "upload refused: "+err.Error())
+	r.Audit().IntegrityFailure(ctx, callerID(ctx), "upload refused: "+why(err))
 	r.writeGateErr(ctx, err)
 }
 
@@ -296,12 +304,12 @@ func (r *router) writeGateErr(ctx *azugo.Context, err error) {
 		ctx.Error(pkerrors.NewProblem("err:document:fileTooLarge",
 			pkerrors.WithStatus(fasthttp.StatusRequestEntityTooLarge),
 			pkerrors.WithTitle("File too large"),
-			pkerrors.WithDetail(err.Error())))
+			pkerrors.WithDetail(why(err))))
 	default:
 		ctx.Error(pkerrors.NewProblem("err:document:malformedUpload",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithTitle("Upload rejected"),
-			pkerrors.WithDetail(err.Error())))
+			pkerrors.WithDetail(why(err))))
 	}
 }
 
@@ -867,10 +875,15 @@ func (r *router) complete(ctx *azugo.Context) {
 	// container rather than two divergent single-signature ones.
 	completed, err := packaging.Complete(fileless, []packaging.File{{Name: srcDoc.Filename, Data: srcBytes}})
 	if err != nil {
-		r.Audit().IntegrityFailure(ctx, caller, "asice complete (fill) failed: "+err.Error())
+		if r.refusedContainer(ctx, err) {
+			r.Audit().IngestOutcome(ctx, caller, false)
+
+			return
+		}
+		r.Audit().IntegrityFailure(ctx, caller, "asice complete (fill) failed: "+why(err))
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not complete the container: "+err.Error())))
+			pkerrors.WithDetail("could not complete the container: "+why(err))))
 
 		return
 	}
@@ -950,10 +963,15 @@ func (r *router) coSignInto(ctx *azugo.Context, caller string, contDoc *store.Do
 
 	completed, cerr := packaging.CoSign(contBytes, fileless)
 	if cerr != nil {
-		r.Audit().IntegrityFailure(ctx, caller, "asice co-sign failed: "+cerr.Error())
+		if r.refusedContainer(ctx, cerr) {
+			r.Audit().IngestOutcome(ctx, caller, false)
+
+			return
+		}
+		r.Audit().IntegrityFailure(ctx, caller, "asice co-sign failed: "+why(cerr))
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not co-sign the container: "+cerr.Error())))
+			pkerrors.WithDetail("could not co-sign the container: "+why(cerr))))
 
 		return
 	}
@@ -1094,10 +1112,13 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 
 	objs, err := packaging.DataObjects(data)
 	if err != nil {
+		if r.refusedContainer(ctx, err) {
+			return
+		}
 		r.alarmRepeatedNames(ctx, err)
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not read the container data objects: "+err.Error())))
+			pkerrors.WithDetail("could not read the container data objects: "+why(err))))
 
 		return
 	}
@@ -1105,19 +1126,22 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 	// Worked out from the bytes, not taken from what was kept: this is the list a
 	// signature is made over.
 	marks, err := packaging.Coverage(data)
+	if r.refusedContainer(ctx, err) {
+		return
+	}
 	if errors.Is(err, packaging.ErrChangedAfterSigning) || errors.Is(err, packaging.ErrMixedSignatures) {
-		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+err.Error())
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+why(err))
 		ctx.Error(pkerrors.NewProblem("err:document:changedAfterSigning",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
 			pkerrors.WithTitle("The document was changed after it was signed"),
-			pkerrors.WithDetail(err.Error())))
+			pkerrors.WithDetail(why(err))))
 
 		return
 	}
 	if err != nil {
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not read the container signatures: "+err.Error())))
+			pkerrors.WithDetail("could not read the container signatures: "+why(err))))
 
 		return
 	}
@@ -1138,7 +1162,7 @@ func (r *router) dataObjects(ctx *azugo.Context) {
 // be read because one name stands twice in it.
 func (r *router) alarmRepeatedNames(ctx *azugo.Context, err error) {
 	if errors.Is(err, packaging.ErrDuplicateNames) {
-		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+err.Error())
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "inner files refused: "+why(err))
 	}
 }
 
@@ -1317,10 +1341,13 @@ func (r *router) extractObject(ctx *azugo.Context) {
 
 	objs, err := packaging.DataObjects(data)
 	if err != nil {
+		if r.refusedContainer(ctx, err) {
+			return
+		}
 		r.alarmRepeatedNames(ctx, err)
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not read the container data objects: "+err.Error())))
+			pkerrors.WithDetail("could not read the container data objects: "+why(err))))
 
 		return
 	}
@@ -1389,10 +1416,15 @@ func (r *router) assemble(ctx *azugo.Context) {
 
 	container, err := packaging.Assemble(docs, sigs)
 	if err != nil {
-		r.Audit().IntegrityFailure(ctx, caller, "asice assemble failed: "+err.Error())
+		if r.refusedContainer(ctx, err) {
+			r.Audit().IngestOutcome(ctx, caller, false)
+
+			return
+		}
+		r.Audit().IntegrityFailure(ctx, caller, "asice assemble failed: "+why(err))
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not assemble the container: "+err.Error())))
+			pkerrors.WithDetail("could not assemble the container: "+why(err))))
 
 		return
 	}
@@ -1430,10 +1462,15 @@ func (r *router) addSignature(ctx *azugo.Context) {
 
 	updated, err := packaging.AddSignature(contBytes, sig)
 	if err != nil {
-		r.Audit().IntegrityFailure(ctx, caller, "asice add-signature failed: "+err.Error())
+		if r.refusedContainer(ctx, err) {
+			r.Audit().IngestOutcome(ctx, caller, false)
+
+			return
+		}
+		r.Audit().IntegrityFailure(ctx, caller, "asice add-signature failed: "+why(err))
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail("could not add the signature: "+err.Error())))
+			pkerrors.WithDetail("could not add the signature: "+why(err))))
 
 		return
 	}
@@ -1634,7 +1671,7 @@ func (r *router) signedFormIsPdf(ctx *azugo.Context, caller string, data []byte)
 
 	observed := string(gate.Kind)
 	if err != nil {
-		observed = "unreadable content (" + err.Error() + ")"
+		observed = "unreadable content (" + why(err) + ")"
 	}
 
 	// High-severity security event (NIS2): a qualified provider answering with the

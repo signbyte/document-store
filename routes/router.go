@@ -188,6 +188,18 @@ func (r *router) writeReplaceErr(ctx *azugo.Context, err error, expectedHash str
 	r.writeStoreErr(ctx, err)
 }
 
+// refusedContainer answers a container, or a new signature, that is not taken for
+// a reason that is no integrity fault: over a bound, or signed with SHA-1. It
+// reports false, writing nothing, for any other error.
+func (r *router) refusedContainer(ctx *azugo.Context, err error) bool {
+	if !errors.Is(err, packaging.ErrTooLarge) && !errors.Is(err, packaging.ErrSHA1Digest) {
+		return false
+	}
+	r.writeStoreErr(ctx, err)
+
+	return true
+}
+
 // writeStoreErr maps store/domain errors to the right HTTP status.
 func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 	switch {
@@ -231,10 +243,24 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 	case errors.Is(err, packaging.ErrDuplicateNames):
 		// Below ErrNotTheSameDocument, which may carry this cause and raises its
 		// own event.
-		r.Audit().IntegrityFailure(ctx, callerID(ctx), "container refused: "+err.Error())
+		r.Audit().IntegrityFailure(ctx, callerID(ctx), "container refused: "+why(err))
 		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
-			pkerrors.WithDetail(err.Error())))
+			pkerrors.WithDetail(why(err))))
+	case errors.Is(err, packaging.ErrTurningName):
+		r.refuseUpload(ctx, err)
+	case errors.Is(err, packaging.ErrTooLarge):
+		// Over a bound, not damaged: no integrity event.
+		r.Audit().CapExceeded(ctx, callerID(ctx))
+		ctx.Error(pkerrors.NewProblem("err:document:fileTooLarge",
+			pkerrors.WithStatus(fasthttp.StatusRequestEntityTooLarge),
+			pkerrors.WithTitle("File too large"),
+			pkerrors.WithDetail(why(err))))
+	case errors.Is(err, packaging.ErrSHA1Digest):
+		ctx.Error(pkerrors.NewProblem("err:document:packagingFailed",
+			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
+			pkerrors.WithTitle("A signature made with SHA-1 is not accepted"),
+			pkerrors.WithDetail(why(err)+"; nothing was stored")))
 	case errors.Is(err, packaging.ErrBadDocumentName):
 		ctx.Error(pkerrors.NewProblem("err:document:notBundleable",
 			pkerrors.WithStatus(fasthttp.StatusUnprocessableEntity),
@@ -250,14 +276,14 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 			pkerrors.WithTitle("Document no longer available"),
 			pkerrors.WithDetail("document bytes are no longer available (purged on TTL/delete)")))
 	case errors.Is(err, documents.ErrUnavailable):
-		// The database or the file store did not answer: an outage, not a fault
-		// of the document, so no security event.
+		// The database did not answer, or the bytes could not be read: an outage,
+		// not a fault of the document, so no security event.
 		ctx.Log().Error("document storage unavailable", zap.Error(err))
 		ctx.Error(retryError{
 			error: pkerrors.NewProblem("err:document:unavailable",
 				pkerrors.WithStatus(fasthttp.StatusServiceUnavailable),
 				pkerrors.WithTitle("Document service unavailable"),
-				pkerrors.WithPublicDetail("the document cannot be read right now; try again shortly")),
+				pkerrors.WithPublicDetail("the document service cannot answer right now; try again shortly")),
 		})
 	case errors.Is(err, documents.ErrIntegrity):
 		// Raised here so that every route that reads stored bytes raises it.
@@ -268,7 +294,11 @@ func (r *router) writeStoreErr(ctx *azugo.Context, err error) {
 		// Unmapped failure: log the cause (kept off the wire — it may name
 		// internals) and return the fixed internal problem; the renderer records
 		// the correlated error line.
-		ctx.Log().Error("unmapped store error", zap.Error(err))
+		if text, ofFile := reason(err); ofFile {
+			ctx.Log().Error("unmapped store error", zap.String("error.message", text))
+		} else {
+			ctx.Log().Error("unmapped store error", zap.Error(err))
+		}
 		ctx.Error(pkerrors.NewProblem("err:document:internal"))
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"go.uber.org/zap"
 
 	"github.com/signbyte/document-store/kms"
 	"github.com/signbyte/document-store/packaging"
@@ -34,10 +35,10 @@ var ErrGone = errors.New("documents: bytes no longer available")
 // document do not hold what it holds. Nothing is stored.
 var ErrNotTheSameDocument = errors.New("documents: the new file is not the same document")
 
-// ErrUnavailable is returned by Content when the database or the file store
-// cannot be read. It says nothing about the stored document, and a later read
-// may succeed.
-var ErrUnavailable = errors.New("documents: storage unavailable")
+// ErrUnavailable is returned when the database did not answer
+// (store.ErrUnavailable), and by Content also when the file store cannot be
+// read. It says nothing about the stored document, and a later call may succeed.
+var ErrUnavailable = store.ErrUnavailable
 
 // ErrIntegrity is returned by Content when the stored content cannot be opened
 // or verified: the key reference, the key or the stored bytes are not what was
@@ -50,11 +51,32 @@ type Service struct {
 	blob  s3.Store
 	kms   kms.KMS
 	ttl   time.Duration
+	log   *zap.Logger
+
+	// putBase is the part of the time a write to the file store may take that
+	// does not depend on its size.
+	putBase time.Duration
+	// stopping ends when the service is told to stop.
+	stopping context.Context
+	stop     context.CancelFunc
+}
+
+// WithLogger sets where the service reports an object it had to leave in the file
+// store. Without it nothing is reported.
+func (s *Service) WithLogger(log *zap.Logger) *Service {
+	s.log = log
+
+	return s
 }
 
 // New builds the service. ttl is the 24h retention window applied at ingest.
 func New(st store.Store, blob s3.Store, k kms.KMS, ttl time.Duration) *Service {
-	return &Service{store: st, blob: blob, kms: k, ttl: ttl}
+	stopping, stop := context.WithCancel(context.Background())
+
+	return &Service{
+		store: st, blob: blob, kms: k, ttl: ttl, log: zap.NewNop(),
+		putBase: putBase, stopping: stopping, stop: stop,
+	}
 }
 
 // CanonicalHash is the B1 digest: base64(SHA-256(bytes)). It is computed ONCE at
@@ -160,7 +182,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 	}
 
 	objKey := ulid.Make().String()
-	if err := s.blob.Put(ctx, objKey, sealed); err != nil {
+	if err := s.put(ctx, objKey, sealed); err != nil {
 		return nil, err
 	}
 
@@ -185,8 +207,7 @@ func (s *Service) Ingest(ctx context.Context, in IngestInput) (*store.Document, 
 		HasSignatures:     hasSignatures,
 	})
 	if err != nil {
-		// Roll back the orphan blob so a failed insert leaves nothing behind.
-		_ = s.blob.Delete(ctx, objKey)
+		s.discardUnwritten(ctx, objKey, err)
 
 		return nil, err
 	}
@@ -297,7 +318,7 @@ func (s *Service) sealAndStore(ctx context.Context, data []byte) (objKey, keyRef
 		return "", "", err
 	}
 	objKey = ulid.Make().String()
-	if err := s.blob.Put(ctx, objKey, sealed); err != nil {
+	if err := s.put(ctx, objKey, sealed); err != nil {
 		return "", "", err
 	}
 
@@ -357,8 +378,7 @@ func (s *Service) Bundle(ctx context.Context, owner, tenantID string, sourceIDs 
 		InnerFiles:       bundleFiles(bundle),
 	})
 	if err != nil {
-		// Roll back the orphan blob so a failed bundle leaves nothing behind.
-		_ = s.blob.Delete(ctx, objKey)
+		s.discardUnwritten(ctx, objKey, err)
 
 		return nil, err
 	}
@@ -367,7 +387,7 @@ func (s *Service) Bundle(ctx context.Context, owner, tenantID string, sourceIDs 
 	// blobs. A failed delete leaves a harmless orphan, never data loss.
 	for _, ref := range absorbed {
 		if ref.StorageRef != "" {
-			_ = s.blob.Delete(ctx, ref.StorageRef)
+			s.discard(ctx, ref.StorageRef)
 		}
 	}
 
@@ -449,18 +469,17 @@ func (s *Service) Rebundle(ctx context.Context, owner, id string, entries []Bund
 		AbsorbSourceIDs:  absorb,
 	})
 	if err != nil {
-		// Roll back the orphan new blob (a CAS rejection leaves nothing behind).
-		_ = s.blob.Delete(ctx, objKey)
+		s.discardUnwritten(ctx, objKey, err)
 
 		return nil, err
 	}
 
 	if old != nil && old.StorageRef != "" {
-		_ = s.blob.Delete(ctx, old.StorageRef)
+		s.discard(ctx, old.StorageRef)
 	}
 	for _, ref := range absorbed {
 		if ref.StorageRef != "" {
-			_ = s.blob.Delete(ctx, ref.StorageRef)
+			s.discard(ctx, ref.StorageRef)
 		}
 	}
 
@@ -553,8 +572,29 @@ func (s *Service) replaceContainer(ctx context.Context, caller store.Caller, hea
 	if CanonicalHash(current) != expectedHash {
 		return nil, store.ErrChainAdvanced
 	}
+	if head.Kind != "pdf" {
+		if err := packaging.CheckNewNames(current, newBytes); err != nil {
+			return nil, err
+		}
+		// A container stored over a bound stays over it, and still takes what
+		// keeps it valid, such as its archive timestamp.
+		if packaging.CheckBounds(current) == nil {
+			if err := packaging.CheckBounds(newBytes); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := sameDocument(head.Kind, current, newBytes); err != nil {
 		return nil, err
+	}
+	if head.Kind != "pdf" {
+		err := packaging.CheckNewSignatures(current, newBytes)
+		if errors.Is(err, packaging.ErrUnreadableSignatures) {
+			return nil, fmt.Errorf("%w: %w", ErrNotTheSameDocument, err)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	hash := CanonicalHash(newBytes)
@@ -569,7 +609,7 @@ func (s *Service) replaceContainer(ctx context.Context, caller store.Caller, hea
 	}
 
 	objKey := ulid.Make().String()
-	if err := s.blob.Put(ctx, objKey, sealed); err != nil {
+	if err := s.put(ctx, objKey, sealed); err != nil {
 		return nil, err
 	}
 
@@ -584,16 +624,15 @@ func (s *Service) replaceContainer(ctx context.Context, caller store.Caller, hea
 		PreservationClass: preservationClass,
 	})
 	if err != nil {
-		// Roll back the orphan new blob (a CAS rejection leaves nothing behind).
-		_ = s.blob.Delete(ctx, objKey)
+		s.discardUnwritten(ctx, objKey, err)
 
 		return nil, err
 	}
 
 	// Ordering: the pointer is committed; now destroy the superseded blob. A
-	// failed delete leaves a harmless orphan (a sweep mops it up), never data loss.
+	// failed delete leaves an object no record points at, never data loss.
 	if old != nil && old.StorageRef != "" {
-		_ = s.blob.Delete(ctx, old.StorageRef)
+		s.discard(ctx, old.StorageRef)
 	}
 
 	return doc, nil
@@ -665,16 +704,14 @@ func (s *Service) DeleteHistoryChain(ctx context.Context, owner, chainRootID str
 // when the bytes were purged. (Audit of the decrypted-byte access is the routes'
 // job — this method emits nothing.)
 //
-// A failure is either ErrUnavailable (it could not be read) or ErrIntegrity (it
-// was read and is not what was stored); a document that is not there, or not the
-// caller's, stays store.ErrNotFound.
+// A failure of the bytes is either ErrUnavailable (they could not be read) or
+// ErrIntegrity (they were read and are not what was stored). A failure to read
+// the row is the store's own: ErrNotFound for a document that is not there or not
+// the caller's, ErrUnavailable when the database did not answer.
 func (s *Service) Content(ctx context.Context, id string, caller store.Caller) (*store.Document, []byte, error) {
 	doc, err := s.store.Get(ctx, id, caller)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil, err
-	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return nil, nil, err
 	}
 	if doc.StorageRef == "" || doc.EncryptionKeyRef == "" {
 		return doc, nil, ErrGone
@@ -761,7 +798,7 @@ func (s *Service) Delete(ctx context.Context, id string, caller store.Caller) (*
 		if ref.StorageRef != "" {
 			// Best effort: the metadata is authoritative; an orphaned object is an
 			// ops concern, not a delete failure.
-			_ = s.blob.Delete(ctx, ref.StorageRef)
+			s.discard(ctx, ref.StorageRef)
 		}
 	}
 
@@ -777,7 +814,7 @@ func (s *Service) Sweep(ctx context.Context, now time.Time, limit int) (int, err
 	}
 	for i := range refs {
 		if refs[i].StorageRef != "" {
-			_ = s.blob.Delete(ctx, refs[i].StorageRef)
+			s.discard(ctx, refs[i].StorageRef)
 		}
 	}
 

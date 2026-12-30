@@ -16,6 +16,13 @@ import (
 // Sentinel errors the procedure error codes map onto, so routes can pick the
 // right HTTP status (document:<reason> — :not_found → 404, :legal_hold → 409).
 var (
+	// ErrUnavailable is returned when the database could not be reached, or is
+	// going away, so the call was not answered. It says nothing about what is
+	// stored, and the same call may succeed later.
+	ErrUnavailable = errors.New("document: storage unavailable")
+	// ErrOutcomeUnknown is added when a call may have been carried out although no
+	// answer to it arrived. A failed call without it wrote nothing.
+	ErrOutcomeUnknown = errors.New("document: it is not known whether the call was carried out")
 	// ErrNotFound is returned when a document is absent OR not owned by the
 	// caller (the two are deliberately indistinguishable — no-IDOR).
 	ErrNotFound = errors.New("document: not found")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -96,9 +97,11 @@ type failure struct {
 
 func storageFailures() []failure {
 	down := errors.New("connection refused")
+	// The database, unlike the file store, says itself that it did not answer.
+	noAnswer := fmt.Errorf("%w: %w", store.ErrUnavailable, down)
 
 	return []failure{
-		{name: "the database cannot be read", store: brokenStore{getErr: down},
+		{name: "the database cannot be read", store: brokenStore{getErr: noAnswer},
 			status: fasthttp.StatusServiceUnavailable, code: "err:document:unavailable"},
 		{name: "the file store cannot be read", blob: brokenBlob{getErr: down},
 			status: fasthttp.StatusServiceUnavailable, code: "err:document:unavailable"},

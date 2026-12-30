@@ -140,7 +140,7 @@ func (a *App) init() error {
 	}
 	a.kms = localKMS
 
-	a.docs = documents.New(a.store, a.blob, a.kms, cfg.RetentionTTL)
+	a.docs = documents.New(a.store, a.blob, a.kms, cfg.RetentionTTL).WithLogger(a.Log())
 
 	// Inbound service authentication (go-authbyte DPoP): callers present
 	// svc:document service tokens (the delegated on-behalf tokens included).
@@ -279,6 +279,11 @@ func (a *App) Start() error {
 // Stop stops the server, then releases the backing store: the requests still
 // being served read and write it until the server has seen the last of them out.
 func (a *App) Stop() {
+	// Before the wait, which a removal from a file store that hangs would hold.
+	if a.docs != nil {
+		a.docs.Stop()
+	}
+
 	// Waits for the requests in flight.
 	a.App.Stop()
 

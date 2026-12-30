@@ -53,7 +53,7 @@ runs the service or integrates against it.
   names its files, and the whole file can still be downloaded.
   **What to do:** nothing before the upgrade. When one of these events names a stored document, do not rely on any
   reading of its inner files made before: get the document signed again from the original files.
-- **Other archives that two programs could read differently** are refused as far as go-asice v1.7.0 refuses them, with
+- **Other archives that two programs could read differently** are refused as far as go-asice v1.8.0 refuses them, with
   the same security event; this release is built with it.
 
 ### Fixed
@@ -64,6 +64,57 @@ runs the service or integrates against it.
   container (`kind` `container`, `status` `signed`) with its inner parts listed as files, because it carries a manifest
   as a container does, and a signature would have gone inside it. The type the file names of itself decides now.
   **What to do:** such a file uploaded before keeps its old record; upload it again to sign it.
+
+### Outages, limits and names
+
+- **Every route answers `503 err:document:unavailable` with `Retry-After` while the database does not answer**: listing,
+  upload, replacing, deleting and the rest, where only the reading of a file's content did. It was
+  `500 err:document:internal`. A refusal by the database stays what it was, and a fault in the service or its SQL stays
+  `500`. An alert that counted `500` for a database outage sees `503`.
+- **A write whose answer from the database is lost keeps its file.** Upload, replacing, bundling and the signature
+  routes removed the new file after any database error, also when the database had saved the record and only the
+  answer was lost: the record then pointed at a file that was gone. The new file is now removed only when it is certain
+  that nothing was saved.
+- **Watch for a file left without a record.** Nothing clears such files by itself, and they hold people's documents.
+  An error line names one in `object_key` (the object in the store is `S3_PREFIX` followed by that key) where it is
+  known: a new file whose record may or may not have been saved, a file that could not be removed, a write the file
+  store never answered, and what is left while the service stops. **Not every such file has a line:** when the
+  database's answer to a delete, to the retention sweep or to a replacement is lost, or the service dies between
+  writing a file and saving its record, the old or new file stays unnamed. Nobody can open it through the service, as
+  its key stood only in the record. **What to do:** alert on error lines that carry `object_key`, and remove an object
+  no record holds as its storage reference; comparing the store's objects with the records finds the unnamed ones.
+- **While the file store refuses a write, or does not answer it in time, the upload, replacing, bundling and signature
+  routes answer `503 err:document:unavailable` with `Retry-After`** and save nothing. It was
+  `500 err:document:internal`, or no answer at all. A write may take 30 seconds and one more for every MiB of the file.
+- **A stop of the service no longer waits for removals from a file store that does not answer.** The keys that are left
+  are written to the log, and the retention sweep takes no further batch.
+- **No refusal writes a file's name into a security event, a log line or the answer's detail**, as a name may hold a
+  person's name and number. **The exception is the request log for `data-objects/{name}`**, which writes the path, and the name is in it. A refused name with a turning character is told by the character (`U+202E`). A reader of
+  those events and details gets the reason without the name.
+- **The upload's answer says `hasSignatures: true` for every container stored as signed**, also one without the strict
+  mark, for which it said `false`.
+- **A container stored before the bounds, and over them, still takes its archive timestamp.** A new signature by SHA-1
+  is refused there too.
+- **The route for a timestamped form (`archived`) holds a container to the rules of the other signature routes:** over
+  the reading bounds it is `413 err:document:fileTooLarge`, and a signature that was not in the stored container and
+  names a file by SHA-1 is `422 err:document:packagingFailed`. Signatures that stood before are not judged. A PDF is as
+  before.
+- **A container with a signature file between 32 and 48 MiB can be signed again**: it was taken at the upload, and the
+  new signature was then refused as `notTheSameDocument` with a high-severity event.
+- **An uploaded container that holds a name with a character that turns the direction of writing is refused**
+  (`422 err:document:malformedUpload`, with a `document.integrity_failure` security event): such a name can show a false
+  ending. The same holds for a container assembled here and for a new form of a stored one that brings such a name in. A
+  container stored before is read and signed as before.
+- **A new signature that names a file by SHA-1 is refused** with `422 err:document:packagingFailed` by `complete`,
+  `add-signature` and `assemble`, and nothing is stored; before, it was stored. A container already signed that way is
+  still taken. **What to do:** a signer that makes such signatures has to move to SHA-256.
+- **A container with too much in it is refused with `413 err:document:fileTooLarge`**: one that unpacks to more than
+  128 MiB, or whose signature files and manifest hold more than 48 MiB or 100,000 XML elements and attributes. This
+  holds for uploads and new signatures, and for reading the files of a container stored before (`data-objects`, which
+  answered `422`). It records no integrity event. A ZIP without the strict container mark (a first entry `mimetype`, not packed, naming ASiC-E) is still recorded as a container when it has a manifest or a signature file and can be read within the bounds. It is an ordinary unsigned file when its first entry `mimetype` names another type, when it cannot be read within the bounds, or when it holds neither a signature nor a list of files.
+- **A PDF form with an empty place to sign is no longer taken as signed**, and a PDF is no longer parsed at the upload.
+- **go-asice v1.8.0** (was v1.7.0), **go-docgate v1.0.9** (was v1.0.8), **go-authbyte v0.58.0** (was v0.54.0),
+  **go-gdpr-audit v1.6.0** (was v1.5.0), **go-sec-events v1.6.0** (was v1.5.0) and **pgx v5.14.1** (was v5.13.0).
 
 ## v0.4.2
 

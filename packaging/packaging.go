@@ -35,6 +35,13 @@ var ErrBadDocumentName = asice.ErrBadDocumentName
 // different files.
 var ErrAmbiguousArchive = asice.ErrAmbiguousArchive
 
+// ErrTooLarge is returned for a container that is over one of the bounds it is
+// read under: what it unpacks to, or the XML of its signature files and manifest.
+var ErrTooLarge = asice.ErrTooLarge
+
+// ErrSHA1Digest is returned for a new signature that names a file by SHA-1.
+var ErrSHA1Digest = asice.ErrSHA1Digest
+
 // MimeType is the ASiC-E container content type.
 const MimeType = asice.MimeType
 
@@ -184,7 +191,7 @@ func filesHoldingUnsigned(container []byte, files []asice.FileCoverage) ([]strin
 		}
 		data, err := readZIP(f, min(left, asice.DefaultLimits.MaxEntryBytes))
 		if err != nil {
-			return nil, fmt.Errorf("%q: %w", f.Name, err)
+			return nil, err
 		}
 		left -= int64(len(data))
 		if holdsUnsigned(data, inside) {
@@ -304,7 +311,7 @@ func refuseRepeated(names []string) error {
 		}
 		clean := path.Clean(strings.ReplaceAll(n, `\`, "/"))
 		if seen[clean] {
-			return fmt.Errorf("%w: %q", ErrDuplicateNames, n)
+			return ErrDuplicateNames
 		}
 		seen[clean] = true
 	}
@@ -333,14 +340,19 @@ func checkNames(container []byte) error {
 }
 
 // CheckUpload refuses bytes that are a container by their marks and hold two
-// entries of one name. Any other ZIP with repeated names passes: nothing opens it.
+// entries of one name, or a name that turns the direction of writing
+// (ErrTurningName). Any other ZIP passes: nothing opens it.
 func CheckUpload(data []byte) error {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil || !markedAsContainer(zr) {
 		return nil
 	}
 
-	return refuseRepeated(entryNames(zr))
+	if err := refuseRepeated(entryNames(zr)); err != nil {
+		return err
+	}
+
+	return refuseTurning(entryNames(zr))
 }
 
 // maxTypeName bounds a "mimetype" entry that is read; a media type is far shorter.
@@ -422,13 +434,38 @@ func Assemble(docs, signatures []File) ([]byte, error) {
 
 // Complete fills LVRTC's FILELESS ASiC-E with the source bytes
 // (asice.AddDocuments) — the primary MVP hash-only path
-// (/documents/{id}/complete).
+// (/documents/{id}/complete). The signature is a new one here, so one that names
+// a file by SHA-1 is refused (ErrSHA1Digest): AddDocuments, which also fills
+// containers signed long ago, takes it.
 func Complete(filelessContainer []byte, docs []File) ([]byte, error) {
 	if err := checkNames(filelessContainer); err != nil {
 		return nil, err
 	}
+	if err := refuseSHA1(filelessContainer); err != nil {
+		return nil, err
+	}
 
 	return asice.AddDocuments(filelessContainer, docs)
+}
+
+// sha1Method is the ds:DigestMethod of a SHA-1 digest.
+const sha1Method = "http://www.w3.org/2000/09/xmldsig#sha1"
+
+// refuseSHA1 refuses a container with a signature that names a file by SHA-1.
+func refuseSHA1(container []byte) error {
+	_, signatures, _, err := asice.Inspect(container)
+	if err != nil {
+		return err
+	}
+	for _, s := range signatures {
+		for _, ref := range s.References {
+			if ref.Algorithm == sha1Method {
+				return ErrSHA1Digest
+			}
+		}
+	}
+
+	return nil
 }
 
 // AddSignature adds a parallel (co-sign) signature to an existing container
@@ -473,8 +510,9 @@ func DataObjects(container []byte) ([]File, error) {
 // as they are unpacked and never held, so this bounds time, not memory.
 const maxCompared = 1 << 30
 
-// maxSignatureFile bounds one signature file, which is held to be read.
-const maxSignatureFile = 32 << 20
+// maxSignatureFile bounds one signature file, which is held to be read: what the
+// container library reads, so that a container taken at the upload can be signed.
+var maxSignatureFile = asice.DefaultLimits.MaxXMLBytes
 
 // SameDocuments checks that next holds the documents current holds — the same
 // data objects, by name and SHA-256 — and every signature current holds, by its
@@ -587,7 +625,7 @@ func contents(container []byte) (objects []string, signed signatures, err error)
 		}
 		n, err := unpack(f, to, most)
 		if err != nil {
-			return nil, signed, fmt.Errorf("%q: %w", f.Name, err)
+			return nil, signed, err
 		}
 		left -= n
 
